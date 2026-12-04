@@ -30,7 +30,7 @@ def _check_live_url(url: str) -> None:
 
 
 def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict[str, Any]]]:
-    """The recovered model and its losses, each as a ``warnings`` entry of the response."""
+    """The recovered model and its deviations, each as a ``warnings`` entry of the response."""
     source = request.source.get_secret_value()
     if request.kind == "live":
         if not get_settings().db_import_allow_live:
@@ -46,7 +46,7 @@ def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict
         logger.warning("Database import failed: %s", type(exc).__name__)
         raise ConversionError(f"Could not read the database ({type(exc).__name__}). "
                               "Check the URL, the credentials and that the server is reachable.") from exc
-    warnings = [{"code": loss.kind, "message": loss.detail, "object": loss.source.object,
-                 "line": loss.source.line, "elementId": loss.element_id,
-                 "limit": loss.limit} for loss in result.losses]
+    warnings = [{"code": deviation.kind, "message": deviation.detail, "object": deviation.source.object,
+                 "line": deviation.source.line, "elementId": deviation.element_id,
+                 "limit": deviation.limit} for deviation in result.deviations]
     return result.model, warnings

@@ -14,7 +14,7 @@ from besser.BUML.metamodel.traceability import CodeArtifact, ModelArtifact, Mode
 from besser.generators.sql import SQLGenerator
 from besser.BUML.notations.db_to_buml.fidelity import check_fidelity, unexplained
 from besser.BUML.notations.db_to_buml import (
-    ColumnInfo, ForeignKeyInfo, LossKind, Rule, SchemaSnapshot, SourceRef, TableInfo, UniqueInfo, db_to_buml,
+    ColumnInfo, ForeignKeyInfo, DeviationKind, Rule, SchemaSnapshot, SourceRef, TableInfo, UniqueInfo, db_to_buml,
     element_id, map_column_type, public_uri, read_live, snapshot_to_buml,
 )
 from besser.utilities.buml_code_builder.trace_model_builder import trace_model_to_code
@@ -177,17 +177,17 @@ def test_a_link_table_becomes_a_many_to_many_association(shop):
     assert all(e.multiplicity.max == UNLIMITED_MAX_MULTIPLICITY for e in association.ends)
 
 
-def test_what_the_model_cannot_hold_is_listed_as_losses(shop):
-    losses = {(loss.kind, loss.source.object): loss for loss in shop.losses}
-    assert losses[(LossKind.TYPE_DETAIL, "customer.name")].element_id == "db:column:customer:name"
-    assert (LossKind.TYPE_DETAIL, "order.total") in losses
-    assert losses[(LossKind.TYPE_FALLBACK, "product.data")].detail == "JSON is typed str."
-    assert (LossKind.DEFAULT, "customer.vip") in losses
-    assert (LossKind.UNIQUE, "customer.unique(email)") in losses
-    assert (LossKind.INDEX, "product.index(title)") in losses
-    assert losses[(LossKind.FK_ACTION, "order.fk(customer_id)")].element_id == "db:fk:order:customer_id"
-    assert (LossKind.VIEW, "vip_customer") in losses
-    assert losses[(LossKind.KEY_IS_FOREIGN, "profile")].element_id == "db:table:profile"
+def test_what_the_model_cannot_hold_is_listed_as_deviations(shop):
+    deviations = {(deviation.kind, deviation.source.object): deviation for deviation in shop.deviations}
+    assert deviations[(DeviationKind.TYPE_DETAIL, "customer.name")].element_id == "db:column:customer:name"
+    assert (DeviationKind.TYPE_DETAIL, "order.total") in deviations
+    assert deviations[(DeviationKind.TYPE_FALLBACK, "product.data")].detail == "JSON is typed str."
+    assert (DeviationKind.DEFAULT, "customer.vip") in deviations
+    assert (DeviationKind.UNIQUE, "customer.unique(email)") in deviations
+    assert (DeviationKind.INDEX, "product.index(title)") in deviations
+    assert deviations[(DeviationKind.FK_ACTION, "order.fk(customer_id)")].element_id == "db:fk:order:customer_id"
+    assert (DeviationKind.VIEW, "vip_customer") in deviations
+    assert deviations[(DeviationKind.KEY_IS_FOREIGN, "profile")].element_id == "db:table:profile"
 
 
 def _table(name, columns, primary_key=(), foreign_keys=(), unique=()):
@@ -218,7 +218,7 @@ def test_a_named_enum_type_is_one_enumeration_and_a_default_value_its_literal():
     assert [lit.name for lit in enumeration._ordered_literals] == ["active", "on_hold"]  # database order, renamed
     member_state = next(a for a in _class(recovery.model, "member").attributes if a.name == "state")
     assert member_state.type is enumeration and member_state.default_value == "active"  # the member name, as the generators read it
-    assert any(loss.kind == LossKind.RENAMED and "on hold" in loss.detail for loss in recovery.losses)
+    assert any(deviation.kind == DeviationKind.RENAMED and "on hold" in deviation.detail for deviation in recovery.deviations)
 
 
 def test_self_references_and_two_keys_to_one_table_get_distinct_names():
@@ -233,37 +233,37 @@ def test_self_references_and_two_keys_to_one_table_get_distinct_names():
     assert {e.multiplicity.min for a in model.associations for e in a.ends if e.name in ("manager", "mentor")} == {0}
 
 
-def test_composite_and_missing_keys_and_keys_to_unknown_tables_are_losses():
+def test_composite_and_missing_keys_and_keys_to_unknown_tables_are_deviations():
     snapshot = _snapshot(
         _table("line", [("order_no", "INTEGER", False), ("pos", "INTEGER", False), ("sku", "TEXT", False)],
                ("order_no", "pos"), [(["sku"], "catalog")]),
         _table("log", [("message", "TEXT", True)]),
     )
     recovery = snapshot_to_buml(snapshot)
-    kinds = {(loss.kind, loss.element_id) for loss in recovery.losses}
-    assert (LossKind.COMPOSITE_KEY, "db:table:line") in kinds
-    assert (LossKind.NO_PRIMARY_KEY, "db:table:log") in kinds
-    assert (LossKind.FK_SKIPPED, "db:table:line") in kinds
+    kinds = {(deviation.kind, deviation.element_id) for deviation in recovery.deviations}
+    assert (DeviationKind.COMPOSITE_KEY, "db:table:line") in kinds
+    assert (DeviationKind.NO_PRIMARY_KEY, "db:table:log") in kinds
+    assert (DeviationKind.FK_SKIPPED, "db:table:line") in kinds
     assert not any(a.is_id for a in _class(recovery.model, "line").attributes)
 
 
-@pytest.mark.parametrize("type_text, expected, loss", [
+@pytest.mark.parametrize("type_text, expected, deviation", [
     ("INTEGER", IntegerType, None),
     ("int(11)", IntegerType, None),
-    ("INTEGER UNSIGNED", IntegerType, LossKind.TYPE_DETAIL),
+    ("INTEGER UNSIGNED", IntegerType, DeviationKind.TYPE_DETAIL),
     ("TINYINT(1)", BooleanType, None),
     ("TINYINT", IntegerType, None),
-    ("VARCHAR(255)", StringType, LossKind.TYPE_DETAIL),
-    ("VARCHAR(50) COLLATE utf8mb4_bin", StringType, LossKind.TYPE_DETAIL),
+    ("VARCHAR(255)", StringType, DeviationKind.TYPE_DETAIL),
+    ("VARCHAR(50) COLLATE utf8mb4_bin", StringType, DeviationKind.TYPE_DETAIL),
     ("DOUBLE PRECISION", FloatType, None),
     ("timestamp with time zone", "datetime", None),
-    ("BLOB", StringType, LossKind.TYPE_FALLBACK),
-    ("GEOMETRY", StringType, LossKind.TYPE_FALLBACK),
+    ("BLOB", StringType, DeviationKind.TYPE_FALLBACK),
+    ("GEOMETRY", StringType, DeviationKind.TYPE_FALLBACK),
 ])
-def test_column_types_map_to_primitive_types(type_text, expected, loss):
+def test_column_types_map_to_primitive_types(type_text, expected, deviation):
     mapping = map_column_type(type_text)
     assert (mapping.type.name if isinstance(expected, str) else mapping.type) == expected
-    assert mapping.loss_kind == loss
+    assert mapping.deviation_kind == deviation
 
 
 # --- ids -----------------------------------------------------------------------------------------
@@ -405,7 +405,7 @@ def test_a_composite_foreign_key_is_one_association(tmp_path):
     (association,) = result.model.associations
     assert association.id == "db:fk:child:pa:pb"
     assert {a.name for a in _class(result.model, "child").attributes} == {"id"}
-    assert any(loss.kind == LossKind.COMPOSITE_KEY and loss.element_id == "db:table:parent" for loss in result.losses)
+    assert any(deviation.kind == DeviationKind.COMPOSITE_KEY and deviation.element_id == "db:table:parent" for deviation in result.deviations)
 
 
 def test_a_link_table_with_a_column_of_its_own_stays_a_class(tmp_path):
@@ -427,13 +427,13 @@ def test_names_b_uml_does_not_accept_are_renamed_and_listed(tmp_path):
     (cls,) = [t for t in result.model.types if isinstance(t, Class)]
     assert cls.name == "my_table" and {a.name for a in cls.attributes} == {"first_name"} | {"id"}
     assert cls.id == element_id("table", "my table") and is_valid_element_id(cls.id)
-    renamed = {loss.source.object for loss in result.losses if loss.kind == LossKind.RENAMED}
+    renamed = {deviation.source.object for deviation in result.deviations if deviation.kind == DeviationKind.RENAMED}
     assert renamed == {"my table", "my table.first-name"}
 
 
-def test_a_check_constraint_is_a_loss(tmp_path):
+def test_a_check_constraint_is_a_deviation(tmp_path):
     path = _sqlite_file(tmp_path / "k.db", "CREATE TABLE t (id INTEGER PRIMARY KEY, age INTEGER CHECK (age > 0));")
-    assert any(loss.kind == LossKind.CHECK and "age > 0" in loss.detail for loss in db_to_buml(str(path)).losses)
+    assert any(deviation.kind == DeviationKind.CHECK and "age > 0" in deviation.detail for deviation in db_to_buml(str(path)).deviations)
 
 
 def test_an_empty_database_gives_an_empty_valid_model(tmp_path):
@@ -453,14 +453,14 @@ def test_comments_become_descriptions():
 # --- MySQL -----------------------------------------------------------------------------------------------
 
 def test_mysql_types_keep_their_unsigned_and_display_width():
-    """str() of a MySQL type drops both, so TINYINT(1) was read as an int and UNSIGNED was lost unreported."""
+    """str() of a MySQL type drops both, so TINYINT(1) was read as an int and UNSIGNED was dropped unreported."""
     from sqlalchemy.dialects import mysql
     from besser.BUML.notations.db_to_buml.extractors.live import _type_text
     dialect = mysql.dialect()
     assert _type_text(mysql.TINYINT(display_width=1), dialect) == "TINYINT(1)"
     assert _type_text(mysql.INTEGER(unsigned=True), dialect) == "INTEGER UNSIGNED"
     assert map_column_type("TINYINT(1)").type is BooleanType
-    assert map_column_type("INTEGER UNSIGNED").loss_kind == LossKind.TYPE_DETAIL
+    assert map_column_type("INTEGER UNSIGNED").deviation_kind == DeviationKind.TYPE_DETAIL
 
 
 MYSQL_URL = os.environ.get("BESSER_TEST_MYSQL_URL")
@@ -478,10 +478,10 @@ def test_a_live_mysql_database_is_recovered():
     assert attributes["vip"].type is BooleanType and attributes["status"].type.name == "customer_status"
     assert [lit.name for lit in attributes["status"].type._ordered_literals] == ["active", "on_hold", "closed"]
     assert customer.metadata.description == "people who buy" and attributes["name"].metadata.description == "full name"
-    losses = {(loss.kind, loss.source.object) for loss in result.losses}
-    assert (LossKind.TYPE_DETAIL, "customer.id") in losses  # UNSIGNED
-    assert (LossKind.FK_ACTION, "order.fk(customer_id)") in losses
-    assert (LossKind.VIEW, "vip_customer") in losses
+    deviations = {(deviation.kind, deviation.source.object) for deviation in result.deviations}
+    assert (DeviationKind.TYPE_DETAIL, "customer.id") in deviations  # UNSIGNED
+    assert (DeviationKind.FK_ACTION, "order.fk(customer_id)") in deviations
+    assert (DeviationKind.VIEW, "vip_customer") in deviations
     assert _association(result.model, "db:link:customer_tag")
     assert "test123" not in repr(result.snapshot) and "test123" not in result.trace.artifacts[0].path
 
@@ -516,8 +516,8 @@ def _columns(snapshot):
     return {(t.name, c.name) for t in snapshot.tables for c in t.columns}
 
 
-def test_a_column_the_generator_names_differently_is_a_loss_and_a_kept_one_is_not(tmp_path):
-    """The loss says what the real generator does: the columns missing from its schema are the ones listed."""
+def test_a_column_the_generator_names_differently_is_a_deviation_and_a_kept_one_is_not(tmp_path):
+    """The deviation says what the real generator does: the columns missing from its schema are the ones listed."""
     source = _sqlite_file(tmp_path / "r.db", RENAMING_SCHEMA)
     result = db_to_buml(str(source))
     SQLGenerator(result.model, str(tmp_path / "gen"), sql_dialect="sqlite").generate()
@@ -526,12 +526,12 @@ def test_a_column_the_generator_names_differently_is_a_loss_and_a_kept_one_is_no
 
     missing = _columns(read_live(source)) - _columns(regenerated)
     assert missing == {("customer", "referred_by"), ("customer_tag", "customer_id"), ("customer_tag", "tag_id")}
-    listed = {loss.source.object for loss in result.losses if loss.kind == LossKind.GENERATED_NAME}
+    listed = {deviation.source.object for deviation in result.deviations if deviation.kind == DeviationKind.GENERATED_NAME}
     assert listed == {"customer.fk(referred_by)", "customer_tag.fk(customer_id)", "customer_tag.fk(tag_id)"}
-    assert all("rename the column" in loss.detail for loss in result.losses if loss.kind == LossKind.GENERATED_NAME)
+    assert all("rename the column" in deviation.detail for deviation in result.deviations if deviation.kind == DeviationKind.GENERATED_NAME)
     # customer_id on `ord` ends in _id, so the generator keeps it and nothing is recorded for it.
     assert ("ord", "customer_id") in _columns(regenerated)
-    assert not any("ord" in loss.source.object for loss in result.losses if loss.kind == LossKind.GENERATED_NAME)
+    assert not any("ord" in deviation.source.object for deviation in result.deviations if deviation.kind == DeviationKind.GENERATED_NAME)
 
 
 def test_a_foreign_key_to_a_link_table_is_skipped_and_listed(tmp_path):
@@ -540,7 +540,7 @@ def test_a_foreign_key_to_a_link_table_is_skipped_and_listed(tmp_path):
                            FOREIGN KEY (customer_id, tag_id) REFERENCES customer_tag (customer_id, tag_id));
     """)
     result = db_to_buml(str(path))
-    assert any(loss.kind == LossKind.FK_SKIPPED and loss.source.object.startswith("note") for loss in result.losses)
+    assert any(deviation.kind == DeviationKind.FK_SKIPPED and deviation.source.object.startswith("note") for deviation in result.deviations)
     assert result.model.validate(raise_exception=False)["success"]
     assert len(_class(result.model, "note").attributes) >= 1  # the class itself is kept
 
@@ -560,11 +560,11 @@ def _canonical(result):
 def test_two_runs_over_the_same_database_give_the_same_trace_apart_from_ids_and_times(shop_path):
     first, second = db_to_buml(str(shop_path)), db_to_buml(str(shop_path))
     assert _canonical(first) == _canonical(second)
-    assert [(l.kind, l.source, l.element_id) for l in first.losses] == [
-        (l.kind, l.source, l.element_id) for l in second.losses]
+    assert [(l.kind, l.source, l.element_id) for l in first.deviations] == [
+        (l.kind, l.source, l.element_id) for l in second.deviations]
 
 
-# --- fidelity: every difference is a loss ------------------------------------------------------------------
+# --- fidelity: every difference is a deviation ------------------------------------------------------------------
 
 def _regenerated(result, tmp_path):
     """The schema the SQL generator writes for the recovered model, read back."""
@@ -582,20 +582,20 @@ FIDELITY_SCHEMA = RENAMING_SCHEMA + """
 """
 
 
-def test_every_difference_from_the_regenerated_schema_is_a_loss(tmp_path):
+def test_every_difference_from_the_regenerated_schema_is_a_deviation(tmp_path):
     result = db_to_buml(str(_sqlite_file(tmp_path / "f.db", FIDELITY_SCHEMA)))
-    differences = check_fidelity(result.snapshot, _regenerated(result, tmp_path), result.losses)
+    differences = check_fidelity(result.snapshot, _regenerated(result, tmp_path), result.deviations)
     assert differences, "the schema was chosen to differ"
-    assert [d for d in differences if d.loss is None] == []
+    assert [d for d in differences if d.deviation is None] == []
 
 
-@pytest.mark.parametrize("dropped", [LossKind.TYPE_DETAIL, LossKind.DEFAULT, LossKind.FK_ACTION, LossKind.INDEX,
-                                     LossKind.CHECK, LossKind.UNIQUE, LossKind.VIEW, LossKind.GENERATED_NAME])
-def test_a_difference_with_no_loss_is_found(tmp_path, dropped):
-    """The check is not vacuous: without the loss of that kind, the difference it explains is reported."""
+@pytest.mark.parametrize("dropped", [DeviationKind.TYPE_DETAIL, DeviationKind.DEFAULT, DeviationKind.FK_ACTION, DeviationKind.INDEX,
+                                     DeviationKind.CHECK, DeviationKind.UNIQUE, DeviationKind.VIEW, DeviationKind.GENERATED_NAME])
+def test_a_difference_with_no_deviation_is_found(tmp_path, dropped):
+    """The check is not vacuous: without the deviation of that kind, the difference it explains is reported."""
     result = db_to_buml(str(_sqlite_file(tmp_path / "f.db", FIDELITY_SCHEMA)))
-    kept = [loss for loss in result.losses if loss.kind != dropped]
-    assert len(kept) < len(result.losses), f"the schema has no {dropped} loss"
+    kept = [deviation for deviation in result.deviations if deviation.kind != dropped]
+    assert len(kept) < len(result.deviations), f"the schema has no {dropped} deviation"
     assert unexplained(check_fidelity(result.snapshot, _regenerated(result, tmp_path), kept))
 
 
@@ -605,9 +605,9 @@ def test_no_difference_when_a_schema_is_compared_with_itself(shop_path):
 
 
 @pytest.mark.skipif(not MYSQL_URL, reason="set BESSER_TEST_MYSQL_URL to a MySQL holding shop_mysql.sql")
-def test_every_difference_for_a_mysql_database_is_a_loss(tmp_path):
+def test_every_difference_for_a_mysql_database_is_a_deviation(tmp_path):
     result = db_to_buml(MYSQL_URL)
-    differences = check_fidelity(result.snapshot, _regenerated(result, tmp_path), result.losses)
+    differences = check_fidelity(result.snapshot, _regenerated(result, tmp_path), result.deviations)
     assert len(differences) > 40 and unexplained(differences) == []
 
 

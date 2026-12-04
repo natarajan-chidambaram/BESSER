@@ -8,7 +8,8 @@ Read: ``CREATE TABLE`` (columns, primary, foreign and unique keys, indexes, CHEC
 comments, enumerations), ``CREATE [UNIQUE] INDEX``, ``ALTER TABLE ... ADD`` of a constraint, and
 ``CREATE VIEW`` (a reference only). Everything else a dump holds (``INSERT``, ``SET``, ``DROP``,
 triggers, procedures) is skipped; a statement that could change the schema and is not read is
-logged at warning level, so the result is never silently shorter than the dump.
+logged at warning level and kept in the snapshot (``unread``), so the result is never silently shorter than
+the dump.
 
 MySQL, SQLite and PostgreSQL dumps are accepted. MySQL is the one tested.
 """
@@ -31,6 +32,9 @@ from besser.BUML.notations.db_to_buml.snapshot import (
 __all__ = ["read_ddl", "DDL_DIALECTS"]
 
 logger = logging.getLogger(__name__)
+
+# How much of an unread statement the snapshot (and so a deviation) keeps.
+SKIPPED_TEXT_CHARS = 80
 
 SOURCE_KIND = "ddl"
 # The dialect name of the snapshot, by the name sqlglot reads it under.
@@ -75,7 +79,7 @@ def read_ddl(text: str, dialect: str = "mysql", name: str = "dump.sql") -> Schem
         statements = sqlglot.parse(text, read=read)
     except SqlglotError as exc:
         raise ValueError(f"The SQL could not be parsed: {str(exc).splitlines()[0]}") from None
-    reader = _Reader(read, name)
+    reader = _Reader(read, name, text)
     for statement in statements:
         if statement is not None:
             reader.read(statement)
@@ -83,11 +87,13 @@ def read_ddl(text: str, dialect: str = "mysql", name: str = "dump.sql") -> Schem
 
 
 class _Reader:
-    def __init__(self, dialect: str, uri: str):
+    def __init__(self, dialect: str, uri: str, text: str = ""):
         self.dialect = dialect
         self.uri = uri
+        self.text = text
         self.tables: Dict[str, _Table] = {}
         self.views: List[SourceRef] = []
+        self.unread: List[SourceRef] = []
 
     def ref(self, obj: str, node=None) -> SourceRef:
         return SourceRef(SOURCE_KIND, self.uri, obj, _line(node) if node is not None else None)
@@ -114,8 +120,22 @@ class _Reader:
             self.skipped(statement)
 
     def skipped(self, statement: exp.Expression) -> None:
-        logger.warning("The SQL statement %r is not read, so what it defines is missing from the model.",
-                       statement.sql(dialect=self.dialect)[:80])
+        """A statement (or part of one) that is not read: logged, and kept in the snapshot as a deviation."""
+        text = statement.sql(dialect=self.dialect)[:SKIPPED_TEXT_CHARS]
+        logger.warning("The SQL statement %r is not read, so what it defines is missing from the model.", text)
+        self.record_unread(statement)
+
+    def record_unread(self, statement: exp.Expression) -> None:
+        """Keep ``statement`` in the snapshot. sqlglot gives a line to identifiers only, so a statement without
+        one (a trigger, parsed as a raw command) is found in the dump by its own text."""
+        text = statement.sql(dialect=self.dialect)[:SKIPPED_TEXT_CHARS]
+        reference = self.ref(text, statement)
+        if reference.line is None and isinstance(statement, exp.Command):
+            start = self.text.find(statement.sql(dialect=self.dialect))
+            if start >= 0:
+                line = self.text.count("\n", 0, start) + 1
+                reference = SourceRef(reference.kind, reference.uri, reference.object, line)
+        self.unread.append(reference)
 
     def create_table(self, statement: exp.Create) -> None:
         schema = statement.this
@@ -225,6 +245,7 @@ class _Reader:
         if table is None:
             logger.warning("Index %r is on table %r, which the dump does not create: not read.",
                            index.name, index.args["table"].name)
+            self.record_unread(statement)
             return
         columns = tuple(ordered.this.name for ordered in index.args["params"].args["columns"])
         if statement.args.get("unique"):
@@ -235,6 +256,7 @@ class _Reader:
     def alter_table(self, statement: exp.Alter) -> None:
         table = self.tables.get(statement.this.name)
         if table is None:
+            self.skipped(statement)
             return
         for action in statement.args.get("actions") or []:
             if isinstance(action, exp.AddConstraint):
@@ -243,13 +265,15 @@ class _Reader:
             else:
                 logger.warning("ALTER TABLE %s: %r is not read, so the table may differ from the dump.",
                                table.name, action.sql(dialect=self.dialect)[:60])
+                self.record_unread(statement)
 
     # -- result -----------------------------------------------------------------------------------------
 
     def snapshot(self) -> SchemaSnapshot:
         tables = tuple(self.freeze(table) for _, table in sorted(self.tables.items()))
         return SchemaSnapshot(dialect=_SNAPSHOT_DIALECT[self.dialect], schema=None, tables=tables,
-                              source=self.ref(""), views=tuple(sorted(self.views, key=lambda v: v.object)))
+                              source=self.ref(""), views=tuple(sorted(self.views, key=lambda v: v.object)),
+                              unread=tuple(self.unread))
 
     def freeze(self, table: _Table) -> TableInfo:
         mysql = self.dialect == "mysql"

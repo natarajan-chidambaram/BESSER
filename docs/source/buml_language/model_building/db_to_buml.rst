@@ -13,7 +13,7 @@ schema always gives the same model, with the same element ids.
     result = db_to_buml("mysql+pymysql://user:password@localhost:3306/shop")
     result.model      # the DomainModel
     result.trace      # a TraceModel: one ModelExtraction, a link per recovered element
-    result.losses     # what the model cannot hold, each with where it was read
+    result.deviations     # what the model cannot hold, each with where it was read
 
 The source is a SQLAlchemy database URL, or the path of a SQLite file (``.db``, ``.sqlite``,
 ``.sqlite3`` or ``.db3``). ``env:NAME`` as the source reads the URL from the environment variable
@@ -33,7 +33,7 @@ A ``.sql`` dump
 
 A dump is read with ``kind="ddl"``: the text is parsed (with `sqlglot <https://sqlglot.com>`_), never
 run, so no database is needed. It gives the same snapshot as a live read, so the mapping, the
-trace and the losses are the same; each item records the line of the dump it was read from.
+trace and the deviations are the same; each item records the line of the dump it was read from.
 
 .. code-block:: python
 
@@ -56,7 +56,7 @@ Mapping rules
 * A column of an enumerated type is typed by an enumeration: one per named database type,
   else one per column. A default naming one of its values becomes the attribute's default.
 * A foreign key becomes a binary association, and its columns are not attributes, a primary key
-  column that is also a foreign key included (a ``key_is_foreign`` loss: a generated table gets
+  column that is also a foreign key included (a ``key_is_foreign`` deviation: a generated table gets
   its own ``id`` primary key and the key is an ordinary column). The end on the referencing class is ``0..1`` when the key
   columns are nullable, else ``1..1``. The end on the referenced class is ``0..1`` when the key
   columns are unique or are the primary key (one-to-one), else ``0..*``.
@@ -73,32 +73,34 @@ elements by id: ``db:table:order``, ``db:column:order:customer_id``,
 keeps (``[A-Za-z0-9_:-]``, at most 128): a name with other characters has them replaced and a
 hash of it appended.
 
-Losses
+Deviations
 ------
 
-What the model cannot hold is not dropped silently: each item is a ``Loss`` of the result,
+What the model cannot hold is not dropped silently: each item is a ``Deviation`` of the result,
 with its kind, the source item and the id of the element it concerns, and a warning is logged.
-The kinds (``LossKind``) are a type detail (a length, a precision, ``UNSIGNED``), a type typed
+The kinds (``DeviationKind``) are a type detail (a length, a precision, ``UNSIGNED``), a type typed
 as a string (``JSON``, ``BLOB``, an unknown type), a server default, a composite or missing
 primary key, a primary key that is also a foreign key, a unique constraint, an index, a check, an ``ON DELETE`` / ``ON UPDATE`` action,
 a foreign key to a table that is not a class, a foreign key to a column that is not the
-primary key (``fk_target``), a comment the generators do not write (``comment``), a view, and an identifier renamed to be a valid B-UML name.
-A ``generated_name`` loss is a table or column the generators would name differently: they
+primary key (``fk_target``), a comment the generators do not write (``comment``), a view, an identifier renamed to be a valid B-UML name,
+and a statement of a dump the reader does not understand, such as a trigger or a procedure (``not_read``, with its line).
+A live read reports none of the last kind: it asks the database for tables, views and their constraints only.
+A ``generated_name`` deviation is a table or column the generators would name differently: they
 name a foreign key column after its association end plus ``_id``, make it one column, name a
 link table after the association in lower case and its columns after the association ends. A
 database migrated from the source to the generated schema would rename these columns.
 
-Each loss also has a ``limit``: ``model`` when B-UML cannot hold the item (a composite key, an index, an
+Each deviation also has a ``limit``: ``model`` when B-UML cannot hold the item (a composite key, an index, an
 ``ON DELETE`` action, a view), ``generator`` when the model can hold it or could, but the generators do not write it
 (a default, a comment, a generated name), and ``None`` when the cause is not decided (a unique constraint).
 
 Checking the round trip
 -----------------------
 
-Nothing missing from the loss list differs. ``fidelity.check_fidelity(source, regenerated, losses)``
+Nothing missing from the deviation list differs. ``fidelity.check_fidelity(source, regenerated, deviations)``
 compares the source snapshot with a snapshot read back from the schema a generator wrote for the
 recovered model, and pairs each difference (a column, a type, a default, a key, a constraint, a
-view) with the loss that explains it. ``unexplained(...)`` returns those with none: each is a
+view) with the deviation that explains it. ``unexplained(...)`` returns those with none: each is a
 defect of the mapping, or a generator behaviour it does not record. The check imports no
 generator, so the caller regenerates and reads the result back. A SQLite file's foreign key actions
 (``ON DELETE``) are read only from table-level ``FOREIGN KEY`` clauses, which is what SQLAlchemy

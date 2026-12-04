@@ -20,7 +20,7 @@ schema gives the same ids and a re-sync matches elements by id. The ids use only
 characters the editor keeps (``[A-Za-z0-9_:-]``, at most 128).
 
 What the model cannot hold (a column length, a composite primary key, an index, an ON DELETE
-action, a view, a renamed identifier) is not dropped silently: each is a :class:`Loss` of the
+action, a view, a renamed identifier) is not dropped silently: each is a :class:`Deviation` of the
 result, naming the element it concerns and where it was read.
 """
 
@@ -42,7 +42,7 @@ from besser.BUML.notations.db_to_buml.snapshot import (
 )
 from besser.utilities.identifiers import sanitize_identifier
 
-__all__ = ["Loss", "LossKind", "Provenance", "Recovery", "Rule", "snapshot_to_buml", "map_column_type",
+__all__ = ["Deviation", "DeviationKind", "Provenance", "Recovery", "Rule", "snapshot_to_buml", "map_column_type",
            "element_id"]
 
 logger = logging.getLogger(__name__)
@@ -59,8 +59,8 @@ _ID_UNSAFE_CHAR = re.compile(r"[^A-Za-z0-9_-]")
 COMMENT_NOT_WRITTEN = "The comment is held by the model as a description, but the SQL generator does not write it."
 
 
-class LossKind:
-    """What a :class:`Loss` is about."""
+class DeviationKind:
+    """What a :class:`Deviation` is about."""
     TYPE_DETAIL = "type_detail"          # length, precision, UNSIGNED, collation
     TYPE_FALLBACK = "type_fallback"      # an unknown or binary/JSON type typed as a string
     DEFAULT = "default"                  # a server default that is not an enumeration value
@@ -76,25 +76,26 @@ class LossKind:
     RENAMED = "renamed"                  # an identifier B-UML does not accept, renamed
     GENERATED_NAME = "generated_name"    # a table or column the generators would name differently
     COMMENT = "comment"                  # a comment the model holds as a description and the generators do not write
+    NOT_READ = "not_read"                # a statement of the dump the reader does not understand (a trigger, a procedure)
     FK_TARGET = "fk_target"              # a foreign key to a column that is not the referenced table's key
 
 
-class LossLimit:
-    """Which part of BESSER lacks what a :class:`Loss` is about."""
+class DeviationLimit:
+    """Which part of BESSER lacks what a :class:`Deviation` is about."""
     MODEL = "model"          # B-UML cannot hold it
     GENERATOR = "generator"  # the model can hold it (or could), the generators do not write it
 
 
 # The usual limit of each kind. A kind missing here is undecided (for example a unique constraint, which
-# ``Property.is_external_id`` might hold): its losses say nothing rather than guess.
+# ``Property.is_external_id`` might hold): its deviations say nothing rather than guess.
 _LIMIT_BY_KIND = {
-    LossKind.TYPE_DETAIL: LossLimit.MODEL, LossKind.TYPE_FALLBACK: LossLimit.MODEL,
-    LossKind.COMPOSITE_KEY: LossLimit.MODEL, LossKind.KEY_IS_FOREIGN: LossLimit.MODEL,
-    LossKind.NO_PRIMARY_KEY: LossLimit.MODEL, LossKind.INDEX: LossLimit.MODEL,
-    LossKind.FK_ACTION: LossLimit.MODEL, LossKind.FK_SKIPPED: LossLimit.MODEL,
-    LossKind.FK_TARGET: LossLimit.MODEL, LossKind.VIEW: LossLimit.MODEL, LossKind.RENAMED: LossLimit.MODEL,
-    LossKind.DEFAULT: LossLimit.GENERATOR, LossKind.COMMENT: LossLimit.GENERATOR,
-    LossKind.GENERATED_NAME: LossLimit.GENERATOR,
+    DeviationKind.TYPE_DETAIL: DeviationLimit.MODEL, DeviationKind.TYPE_FALLBACK: DeviationLimit.MODEL,
+    DeviationKind.COMPOSITE_KEY: DeviationLimit.MODEL, DeviationKind.KEY_IS_FOREIGN: DeviationLimit.MODEL,
+    DeviationKind.NO_PRIMARY_KEY: DeviationLimit.MODEL, DeviationKind.INDEX: DeviationLimit.MODEL,
+    DeviationKind.FK_ACTION: DeviationLimit.MODEL, DeviationKind.FK_SKIPPED: DeviationLimit.MODEL,
+    DeviationKind.FK_TARGET: DeviationLimit.MODEL, DeviationKind.VIEW: DeviationLimit.MODEL, DeviationKind.RENAMED: DeviationLimit.MODEL,
+    DeviationKind.DEFAULT: DeviationLimit.GENERATOR, DeviationKind.COMMENT: DeviationLimit.GENERATOR,
+    DeviationKind.GENERATED_NAME: DeviationLimit.GENERATOR,
 }
 
 
@@ -113,15 +114,15 @@ class Rule:
 
 
 @dataclass(frozen=True)
-class Loss:
+class Deviation:
     """Something of the source the model does not hold.
 
     Attributes:
-        kind: A :class:`LossKind` value.
+        kind: A :class:`DeviationKind` value.
         source: Where it was read.
-        detail: What was lost, for a person.
+        detail: What deviates, for a person.
         element_id: The id of the recovered element it concerns (None when nothing was recovered).
-        limit: A :class:`LossLimit` value: which part of BESSER lacks it (None when undecided).
+        limit: A :class:`DeviationLimit` value: which part of BESSER lacks it (None when undecided).
     """
     kind: str
     source: SourceRef
@@ -140,9 +141,9 @@ class Provenance:
 
 @dataclass(frozen=True)
 class Recovery:
-    """A mapped schema: the model, what it lost and where each element came from."""
+    """A mapped schema: the model, what it deviates in and where each element came from."""
     model: DomainModel
-    losses: Tuple[Loss, ...]
+    deviations: Tuple[Deviation, ...]
     provenance: Tuple[Provenance, ...]
 
 
@@ -201,7 +202,7 @@ _ARGUMENT_FREE_TYPES = (IntegerType, BooleanType)
 class TypeMapping:
     """The B-UML type of a column type, and what of the column type it does not hold."""
     type: DataType
-    loss_kind: Optional[str] = None
+    deviation_kind: Optional[str] = None
 
 
 def map_column_type(type_text: str) -> TypeMapping:
@@ -221,13 +222,13 @@ def map_column_type(type_text: str) -> TypeMapping:
         return TypeMapping(BooleanType)
     first = base_words[0] if base_words else ""
     if base in _STRING_STAND_INS or first in _STRING_STAND_INS:
-        return TypeMapping(StringType, LossKind.TYPE_FALLBACK)
+        return TypeMapping(StringType, DeviationKind.TYPE_FALLBACK)
     mapped = _TYPE_MAPPING.get(base) or _TYPE_MAPPING.get(first)
     if mapped is None:
-        return TypeMapping(StringType, LossKind.TYPE_FALLBACK)
+        return TypeMapping(StringType, DeviationKind.TYPE_FALLBACK)
     exact = base in _TYPE_MAPPING and base_words == words
     if not exact or (arguments and mapped not in _ARGUMENT_FREE_TYPES):
-        return TypeMapping(mapped, LossKind.TYPE_DETAIL)
+        return TypeMapping(mapped, DeviationKind.TYPE_DETAIL)
     return TypeMapping(mapped)
 
 
@@ -269,11 +270,11 @@ def _unique_name(base: str, used: Set[str]) -> str:
 # ---------------------------------------------------------------------------------------------
 
 class _Mapper:
-    """One mapping of one snapshot: collects the model, the losses and the provenance."""
+    """One mapping of one snapshot: collects the model, the deviations and the provenance."""
 
     def __init__(self, snapshot: SchemaSnapshot):
         self.snapshot = snapshot
-        self.losses: List[Loss] = []
+        self.deviations: List[Deviation] = []
         self.provenance: List[Provenance] = []
         self.classes: Dict[str, Class] = {}
         self.enumerations: Dict[str, Enumeration] = {}
@@ -285,9 +286,9 @@ class _Mapper:
 
     # -- helpers --------------------------------------------------------------------------
 
-    def lose(self, kind: str, source: SourceRef, detail: str, element: Optional[Element] = None,
+    def deviate(self, kind: str, source: SourceRef, detail: str, element: Optional[Element] = None,
              limit: Optional[str] = None):
-        self.losses.append(Loss(kind, source, detail, element.id if element is not None else None,
+        self.deviations.append(Deviation(kind, source, detail, element.id if element is not None else None,
                                 limit or _LIMIT_BY_KIND.get(kind)))
 
     def traced(self, element: Element, source: SourceRef, rule: str) -> Element:
@@ -295,10 +296,10 @@ class _Mapper:
         return element
 
     def name(self, text: str, source: SourceRef) -> str:
-        """``text`` as a B-UML name; a change is a :attr:`LossKind.RENAMED` loss."""
+        """``text`` as a B-UML name; a change is a :attr:`DeviationKind.RENAMED` deviation."""
         name = sanitize_identifier(text, ascii_only=True)
         if name != text:
-            self.lose(LossKind.RENAMED, source, f"{text!r} is named {name!r}.")
+            self.deviate(DeviationKind.RENAMED, source, f"{text!r} is named {name!r}.")
         return name
 
     # -- tables -----------------------------------------------------------------------------
@@ -317,7 +318,10 @@ class _Mapper:
             if table.name in link_tables:
                 self.link_association(table)
         for view in self.snapshot.views:
-            self.lose(LossKind.VIEW, view, f"View {view.object!r} is not mapped.")
+            self.deviate(DeviationKind.VIEW, view, f"View {view.object!r} is not mapped.")
+        for statement in self.snapshot.unread:
+            self.deviate(DeviationKind.NOT_READ, statement,
+                      f"The statement {statement.object!r} is not read, so what it defines is not in the model.")
 
         source = self.snapshot.source
         name = model_name or (self.name(self.snapshot.schema, source) if self.snapshot.schema else DEFAULT_MODEL_NAME)
@@ -325,11 +329,11 @@ class _Mapper:
                             associations=set(self.associations))
         model.id = element_id("schema", self.snapshot.schema or DEFAULT_MODEL_NAME)
         self.traced(model, source, Rule.SCHEMA)
-        if self.losses:
+        if self.deviations:
             logger.warning("The model recovered from %s does not hold %d item(s) of the schema (%s); "
-                           "they are listed as losses.", source.uri, len(self.losses),
-                           ", ".join(sorted({loss.kind for loss in self.losses})))
-        return Recovery(model, tuple(self.losses), tuple(self.provenance))
+                           "they are listed as deviations.", source.uri, len(self.deviations),
+                           ", ".join(sorted({deviation.kind for deviation in self.deviations})))
+        return Recovery(model, tuple(self.deviations), tuple(self.provenance))
 
     def table_class(self, table: TableInfo):
         fk_columns = {column for fk in table.foreign_keys for column in fk.columns}
@@ -339,7 +343,7 @@ class _Mapper:
                     id=element_id("table", table.name))
         self.traced(cls, table.source, Rule.TABLE)
         if cls.name.lower() != table.name:
-            self.lose(LossKind.GENERATED_NAME, table.source,
+            self.deviate(DeviationKind.GENERATED_NAME, table.source,
                       f"A generated schema names the table of a class in lower case ({cls.name.lower()!r}), "
                       f"not {table.name!r}.", cls)
         members: Set[str] = set()
@@ -347,73 +351,73 @@ class _Mapper:
             # A foreign key column is the association. Kept as an attribute too, the generators would
             # define the column twice (the model's validation warns), even when it is the primary key.
             if column.name in fk_columns:
-                self.foreign_key_column_losses(column, cls)
+                self.foreign_key_column_deviations(column, cls)
                 continue
             prop = self.attribute(table, column, is_id=column.name == single_pk, used=members)
             cls.add_attribute(prop)
         key_is_foreign = [column for column in table.primary_key if column in fk_columns]
         if key_is_foreign:
-            self.lose(LossKind.KEY_IS_FOREIGN, table.source,
+            self.deviate(DeviationKind.KEY_IS_FOREIGN, table.source,
                       f"Primary key column(s) {', '.join(key_is_foreign)} are also a foreign key: the association "
                       f"holds them, so a generated table has its own `id` primary key and the foreign key is an "
                       f"ordinary column (unique only if the association is one-to-one).", cls)
         if len(table.primary_key) > 1:
-            self.lose(LossKind.COMPOSITE_KEY, table.source,
+            self.deviate(DeviationKind.COMPOSITE_KEY, table.source,
                       f"Primary key ({', '.join(table.primary_key)}) has several columns, which B-UML cannot hold "
                       f"as one id: a generated table gets its own `id` primary key, and nothing keeps "
                       f"({', '.join(table.primary_key)}) unique.", cls)
         elif not table.primary_key:
-            self.lose(LossKind.NO_PRIMARY_KEY, table.source, f"Table {table.name!r} has no primary key.", cls)
+            self.deviate(DeviationKind.NO_PRIMARY_KEY, table.source, f"Table {table.name!r} has no primary key.", cls)
         if table.comment:
-            self.lose(LossKind.COMMENT, table.source, COMMENT_NOT_WRITTEN, cls)
+            self.deviate(DeviationKind.COMMENT, table.source, COMMENT_NOT_WRITTEN, cls)
         for unique in table.unique_constraints:
             if not any(fk.columns == unique.columns for fk in table.foreign_keys):
-                self.lose(LossKind.UNIQUE, unique.source,
+                self.deviate(DeviationKind.UNIQUE, unique.source,
                           f"Unique ({', '.join(unique.columns)}) is not held by the model.", cls)
         for index in table.indexes:
-            self.lose(LossKind.INDEX, index.source, f"Index ({', '.join(index.columns)}) is not held by the model.",
+            self.deviate(DeviationKind.INDEX, index.source, f"Index ({', '.join(index.columns)}) is not held by the model.",
                       cls)
         for check in table.checks:
-            self.lose(LossKind.CHECK, check.source, f"Check {check.sqltext} is not held by the model.", cls)
+            self.deviate(DeviationKind.CHECK, check.source, f"Check {check.sqltext} is not held by the model.", cls)
         self.classes[table.name] = cls
         self.member_names[table.name] = members
 
-    def foreign_key_column_losses(self, column: ColumnInfo, cls: Class):
+    def foreign_key_column_deviations(self, column: ColumnInfo, cls: Class):
         """What a foreign key column held besides the key: the generators write the column from the association."""
         mapping = map_column_type(column.type)
-        if mapping.loss_kind is not None:
-            self.lose(mapping.loss_kind, column.source,
+        if mapping.deviation_kind is not None:
+            self.deviate(mapping.deviation_kind, column.source,
                       f"{column.type} is generated with the type of the referenced id, so its detail is not kept.",
-                      cls, LossLimit.GENERATOR)
+                      cls, DeviationLimit.GENERATOR)
         if column.default is not None and column.default.strip().upper() != "NULL":
-            self.lose(LossKind.DEFAULT, column.source, f"Server default {column.default} is not held by the model.",
+            self.deviate(DeviationKind.DEFAULT, column.source, f"Server default {column.default} is not held by the model.",
                       cls)
         if column.comment:
-            self.lose(LossKind.COMMENT, column.source, COMMENT_NOT_WRITTEN, cls)
+            self.deviate(DeviationKind.COMMENT, column.source, COMMENT_NOT_WRITTEN, cls)
 
     def attribute(self, table: TableInfo, column: ColumnInfo, is_id: bool, used: Set[str]) -> Property:
         enumeration = self.enumeration(table, column) if column.enum_values else None
-        default_value, losses = None, []
+        default_value, deviations = None, []
         if enumeration is not None:
             prop_type = enumeration
             cleaned = _clean_default(column.default)
             default_value = cleaned if cleaned in {lit.name for lit in enumeration.literals} else None  # the member name: what the generators read
-            losses.append((LossKind.TYPE_DETAIL, f"{column.type} is generated as a string column: the database "
+            deviations.append((DeviationKind.TYPE_DETAIL, f"{column.type} is generated as a string column: the database "
                                                  f"no longer rejects a value outside the enumeration.",
-                           LossLimit.GENERATOR))
+                           DeviationLimit.GENERATOR))
             if cleaned is not None and default_value is None:
-                losses.append((LossKind.DEFAULT, f"Default {column.default} is not a value of {enumeration.name}.",
-                               LossLimit.MODEL))
+                deviations.append((DeviationKind.DEFAULT, f"Default {column.default} is not a value of {enumeration.name}.",
+                               DeviationLimit.MODEL))
             elif default_value is not None:
-                losses.append((LossKind.DEFAULT, f"Default {column.default} is held by the model, but the SQL "
+                deviations.append((DeviationKind.DEFAULT, f"Default {column.default} is held by the model, but the SQL "
                                                  f"generator writes no defaults.", None))
         else:
             mapping = map_column_type(column.type)
             prop_type = mapping.type
-            if mapping.loss_kind is not None:
-                losses.append((mapping.loss_kind, f"{column.type} is typed {prop_type.name}.", None))
+            if mapping.deviation_kind is not None:
+                deviations.append((mapping.deviation_kind, f"{column.type} is typed {prop_type.name}.", None))
             if column.default is not None and column.default.strip().upper() != "NULL":
-                losses.append((LossKind.DEFAULT, f"Server default {column.default} is not held by the model.", None))
+                deviations.append((DeviationKind.DEFAULT, f"Server default {column.default} is not held by the model.", None))
         prop = Property(
             name=_unique_name(self.name(column.name, column.source), used), type=prop_type,
             is_id=is_id, is_optional=column.nullable and not is_id, default_value=default_value,
@@ -421,9 +425,9 @@ class _Mapper:
             id=element_id("column", table.name, column.name),
         )
         if column.comment:
-            losses.append((LossKind.COMMENT, COMMENT_NOT_WRITTEN, None))
-        for kind, detail, limit in losses:
-            self.lose(kind, column.source, detail, prop, limit)
+            deviations.append((DeviationKind.COMMENT, COMMENT_NOT_WRITTEN, None))
+        for kind, detail, limit in deviations:
+            self.deviate(kind, column.source, detail, prop, limit)
         return self.traced(prop, column.source, Rule.COLUMN)
 
     def enumeration(self, table: TableInfo, column: ColumnInfo) -> Enumeration:
@@ -456,7 +460,7 @@ class _Mapper:
         target_table = fk.referred_table
         source_class = self.classes[table.name]
         if target_table in link_tables or target_table not in self.classes:
-            self.lose(LossKind.FK_SKIPPED, fk.source,
+            self.deviate(DeviationKind.FK_SKIPPED, fk.source,
                       f"Foreign key ({', '.join(fk.columns)}) references {target_table!r}, which is not a class.",
                       source_class)
             return
@@ -491,7 +495,7 @@ class _Mapper:
         actions = [f"ON {verb} {action}" for verb, action in (("DELETE", fk.on_delete), ("UPDATE", fk.on_update))
                    if action]
         if actions:
-            self.lose(LossKind.FK_ACTION, fk.source, f"{' '.join(actions)} is not held by the model.", association)
+            self.deviate(DeviationKind.FK_ACTION, fk.source, f"{' '.join(actions)} is not held by the model.", association)
 
     def generated_foreign_key(self, fk: ForeignKeyInfo, end_name: str, target_table: str, association):
         """Record how the generators' foreign key column differs from ``fk``.
@@ -501,17 +505,17 @@ class _Mapper:
         """
         generated = f"{end_name}_id"
         if len(fk.columns) > 1:
-            self.lose(LossKind.GENERATED_NAME, fk.source,
+            self.deviate(DeviationKind.GENERATED_NAME, fk.source,
                       f"Foreign key ({', '.join(fk.columns)}) has several columns: a generated schema has the one "
                       f"column {generated!r} to the id of {target_table!r}, so they are not kept.", association)
         elif fk.columns and fk.columns[0] != generated:
-            self.lose(LossKind.GENERATED_NAME, fk.source,
+            self.deviate(DeviationKind.GENERATED_NAME, fk.source,
                       f"A generated schema names a foreign key column after the association end plus '_id' "
                       f"({generated!r}), so it has no column {fk.columns[0]!r}: a migration from this database "
                       f"would rename the column.", association)
         key = self.tables[target_table].primary_key
         if len(fk.columns) == 1 and tuple(fk.referred_columns) != key:
-            self.lose(LossKind.FK_TARGET, fk.source,
+            self.deviate(DeviationKind.FK_TARGET, fk.source,
                       f"Foreign key {fk.columns[0]!r} references {target_table}.{', '.join(fk.referred_columns)}, "
                       f"which is not the primary key: a generated column references the id of {target_table!r}.",
                       association)
@@ -520,7 +524,7 @@ class _Mapper:
         fk_a, fk_b = table.foreign_keys
         table_a, table_b = fk_a.referred_table, fk_b.referred_table
         if table_a not in self.classes or table_b not in self.classes:
-            self.lose(LossKind.FK_SKIPPED, table.source,
+            self.deviate(DeviationKind.FK_SKIPPED, table.source,
                       f"Link table {table.name!r} references a table that is not a class.")
             return
         class_a, class_b = self.classes[table_a], self.classes[table_b]
@@ -541,12 +545,12 @@ class _Mapper:
         self.traced(on_a, fk_b.source, Rule.LINK_COLUMN)
         self.traced(on_b, fk_a.source, Rule.LINK_COLUMN)
         if association.name.lower() != table.name:
-            self.lose(LossKind.GENERATED_NAME, table.source,
+            self.deviate(DeviationKind.GENERATED_NAME, table.source,
                       f"A generated schema names a link table after the association in lower case "
                       f"({association.name.lower()!r}), not {table.name!r}.", association)
         for fk, end in ((fk_a, on_b), (fk_b, on_a)):  # the end typed by the table the key references
             if len(fk.columns) != 1 or fk.columns[0] != end.name:
-                self.lose(LossKind.GENERATED_NAME, fk.source,
+                self.deviate(DeviationKind.GENERATED_NAME, fk.source,
                           f"A generated link table names its columns after the association ends ({end.name!r}), "
                           f"so it has no column ({', '.join(fk.columns)}): a migration from this database "
                           f"would rename the column.", association)
@@ -556,7 +560,7 @@ class _Mapper:
             actions = [f"ON {verb} {action}" for verb, action in (("DELETE", fk.on_delete), ("UPDATE", fk.on_update))
                        if action]
             if actions:
-                self.lose(LossKind.FK_ACTION, fk.source, f"{' '.join(actions)} is not held by the model.", association)
+                self.deviate(DeviationKind.FK_ACTION, fk.source, f"{' '.join(actions)} is not held by the model.", association)
 
 
 def _is_link_table(table: TableInfo) -> bool:

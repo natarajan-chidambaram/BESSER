@@ -1,9 +1,9 @@
-"""Check that every difference between a source schema and the schema regenerated from its model is a loss.
+"""Check that every difference between a source schema and the schema regenerated from its model is a deviation.
 
-The rule of the reverse engineering: what is not listed as a :class:`~.mapping.Loss` is identical in the
+The rule of the reverse engineering: what is not listed as a :class:`~.mapping.Deviation` is identical in the
 regenerated schema. :func:`check_fidelity` compares two snapshots (the source and the one read back from
-the regenerated database) and pairs each difference with the loss that explains it. A difference with
-no loss is a defect of the mapping, or a generator behaviour it does not record yet.
+the regenerated database) and pairs each difference with the deviation that explains it. A difference with
+no deviation is a defect of the mapping, or a generator behaviour it does not record yet.
 
 It compares snapshots only, so it imports no generator: the caller regenerates and reads the result.
 """
@@ -14,19 +14,19 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from besser.BUML.notations.db_to_buml.mapping import Loss, LossKind
+from besser.BUML.notations.db_to_buml.mapping import Deviation, DeviationKind
 from besser.BUML.notations.db_to_buml.snapshot import (
     ColumnInfo, ForeignKeyInfo, SchemaSnapshot, TableInfo,
 )
 
 __all__ = ["Difference", "check_fidelity", "unexplained"]
 
-# A difference in the columns, keys or constraints of a table that these losses explain.
+# A difference in the columns, keys or constraints of a table that these deviations explain.
 _STRUCTURAL = frozenset({
-    LossKind.GENERATED_NAME, LossKind.COMPOSITE_KEY, LossKind.KEY_IS_FOREIGN, LossKind.RENAMED,
-    LossKind.NO_PRIMARY_KEY, LossKind.FK_SKIPPED, LossKind.FK_TARGET,
+    DeviationKind.GENERATED_NAME, DeviationKind.COMPOSITE_KEY, DeviationKind.KEY_IS_FOREIGN, DeviationKind.RENAMED,
+    DeviationKind.NO_PRIMARY_KEY, DeviationKind.FK_SKIPPED, DeviationKind.FK_TARGET,
 })
-_TYPE_LOSSES = frozenset({LossKind.TYPE_DETAIL, LossKind.TYPE_FALLBACK})
+_TYPE_DEVIATIONS = frozenset({DeviationKind.TYPE_DETAIL, DeviationKind.TYPE_FALLBACK})
 _NO_ACTION = (None, "NO ACTION", "RESTRICT")
 # Spellings of one type, so that INT and INTEGER (or MySQL's BOOLEAN and TINYINT(1)) are not a difference.
 _TYPE_SPELLINGS = {"int": "integer", "tinyint(1)": "boolean", "bool": "boolean"}
@@ -41,22 +41,22 @@ class Difference:
         table: The source table it belongs to (the regenerated name when the table is not in the source).
         object: The item, in the form of :attr:`SourceRef.object` (``customer.email``).
         detail: The two sides, for the report.
-        loss: The loss that explains it, None when nothing does.
+        deviation: The deviation that explains it, None when nothing does.
     """
     kind: str
     table: str
     object: str
     detail: str
-    loss: Optional[Loss] = None
+    deviation: Optional[Deviation] = None
 
 
 def unexplained(differences: Sequence[Difference]) -> List[Difference]:
-    """The differences no loss explains."""
-    return [difference for difference in differences if difference.loss is None]
+    """The differences no deviation explains."""
+    return [difference for difference in differences if difference.deviation is None]
 
 
-def check_fidelity(source: SchemaSnapshot, regenerated: SchemaSnapshot, losses: Sequence[Loss]) -> List[Difference]:
-    """Every difference between ``source`` and ``regenerated``, each with the loss that explains it (or None)."""
+def check_fidelity(source: SchemaSnapshot, regenerated: SchemaSnapshot, deviations: Sequence[Deviation]) -> List[Difference]:
+    """Every difference between ``source`` and ``regenerated``, each with the deviation that explains it (or None)."""
     found: List[Tuple[str, str, str, str, "_Rule"]] = []
     source_tables = {table.name.lower(): table for table in source.tables}
     regenerated_tables = {table.name.lower(): table for table in regenerated.tables}
@@ -72,15 +72,15 @@ def check_fidelity(source: SchemaSnapshot, regenerated: SchemaSnapshot, losses: 
     for view in source.views:
         if view.object not in regenerated_views:
             found.append(("view_missing", view.object, view.object, "views are not regenerated",
-                          _kinds(LossKind.VIEW, view.object)))
-    return [Difference(kind, table, obj, detail, _explaining(rule, losses)) for kind, table, obj, detail, rule in found]
+                          _kinds(DeviationKind.VIEW, view.object)))
+    return [Difference(kind, table, obj, detail, _explaining(rule, deviations)) for kind, table, obj, detail, rule in found]
 
 
 # -- what explains a difference ----------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class _Rule:
-    """A loss explains a difference when its kind is in ``kinds`` and it is on ``object``
+    """A deviation explains a difference when its kind is in ``kinds`` and it is on ``object``
     (or, with ``within``, anywhere in that table)."""
     kinds: Optional[frozenset]
     object: str
@@ -99,14 +99,14 @@ def _structural(table: str) -> _Rule:
     return _Rule(_STRUCTURAL, table, within=table)
 
 
-def _explaining(rule: _Rule, losses: Sequence[Loss]) -> Optional[Loss]:
-    for loss in losses:
-        if rule.kinds is not None and loss.kind not in rule.kinds:
+def _explaining(rule: _Rule, deviations: Sequence[Deviation]) -> Optional[Deviation]:
+    for deviation in deviations:
+        if rule.kinds is not None and deviation.kind not in rule.kinds:
             continue
-        where = loss.source.object
+        where = deviation.source.object
         if where == rule.object or (rule.within is not None and where.startswith(rule.within + ".")) \
                 or (rule.within is not None and where == rule.within):
-            return loss
+            return deviation
     return None
 
 
@@ -118,23 +118,23 @@ def _compare_tables(table: TableInfo, other: TableInfo):
         yield ("table_renamed", table.name, table.name, f"{table.name} -> {other.name}", structural)
     if (table.comment or None) != (other.comment or None):
         yield ("comment_changed", table.name, table.name, f"{table.comment!r} -> {other.comment!r}",
-               _kinds(LossKind.COMMENT, table.name))
+               _kinds(DeviationKind.COMMENT, table.name))
     yield from _compare_columns(table, other, structural)
     yield from _compare_foreign_keys(table, other, structural)
-    yield from _compare_named(table, other, structural, "unique", LossKind.UNIQUE,
+    yield from _compare_named(table, other, structural, "unique", DeviationKind.UNIQUE,
                               lambda t: [(u.columns, u.source.object) for u in t.unique_constraints])
-    yield from _compare_named(table, other, structural, "index", LossKind.INDEX,
+    yield from _compare_named(table, other, structural, "index", DeviationKind.INDEX,
                               lambda t: [(i.columns, i.source.object) for i in t.indexes])
-    yield from _compare_named(table, other, structural, "check", LossKind.CHECK,
+    yield from _compare_named(table, other, structural, "check", DeviationKind.CHECK,
                               lambda t: [(c.sqltext, c.source.object) for c in t.checks])
 
 
-def _compare_named(table, other, structural, label, loss_kind, items):
+def _compare_named(table, other, structural, label, deviation_kind, items):
     """A unique constraint, index or check present on one side only."""
     mine, theirs = dict(items(table)), dict(items(other))
     for key, obj in mine.items():
         if key not in theirs:
-            yield (f"{label}_missing", table.name, obj, f"{key} is not regenerated", _kinds(loss_kind, obj))
+            yield (f"{label}_missing", table.name, obj, f"{key} is not regenerated", _kinds(deviation_kind, obj))
     for key, obj in theirs.items():
         if key not in mine:
             yield (f"{label}_extra", table.name, obj, f"{key} only in the regenerated schema", structural)
@@ -169,13 +169,13 @@ def _compare_column(table: TableInfo, column: ColumnInfo, other: ColumnInfo, str
         yield ("nullable_changed", table.name, obj, f"nullable: {column.nullable} -> {other.nullable}",
                structural)
     if _canonical_type(column.type) != _canonical_type(other.type):
-        yield ("type_changed", table.name, obj, f"{column.type} -> {other.type}", _kinds(_TYPE_LOSSES, obj))
+        yield ("type_changed", table.name, obj, f"{column.type} -> {other.type}", _kinds(_TYPE_DEVIATIONS, obj))
     if (column.default or None) != (other.default or None):
         yield ("default_changed", table.name, obj, f"default: {column.default} -> {other.default}",
-               _kinds(LossKind.DEFAULT, obj))
+               _kinds(DeviationKind.DEFAULT, obj))
     if (column.comment or None) != (other.comment or None):
         yield ("comment_changed", table.name, obj, f"{column.comment!r} -> {other.comment!r}",
-               _kinds(LossKind.COMMENT, obj))
+               _kinds(DeviationKind.COMMENT, obj))
 
 
 def _compare_foreign_keys(table: TableInfo, other: TableInfo, structural: _Rule):
@@ -193,7 +193,7 @@ def _compare_foreign_keys(table: TableInfo, other: TableInfo, structural: _Rule)
             for verb, a, b in (("DELETE", fk.on_delete, twin.on_delete), ("UPDATE", fk.on_update, twin.on_update)):
                 if (a not in _NO_ACTION or b not in _NO_ACTION) and a != b:
                     yield ("fk_action_changed", table.name, fk.source.object, f"ON {verb} {a} -> {b}",
-                           _kinds(LossKind.FK_ACTION, fk.source.object))
+                           _kinds(DeviationKind.FK_ACTION, fk.source.object))
         for fk in mine[len(theirs):]:
             yield ("fk_missing", table.name, fk.source.object, "not regenerated", structural)
         for fk in theirs[len(mine):]:

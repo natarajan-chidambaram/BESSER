@@ -13,7 +13,7 @@ def _classes(response):
     return {e["name"] for e in response.json()["model"]["elements"].values() if e.get("type") == "Class"}
 
 
-def test_a_dump_gives_a_class_diagram_and_its_losses(client):
+def test_a_dump_gives_a_class_diagram_and_its_deviations(client):
     response = client.post(URL, json={"kind": "ddl", "source": SHOP, "name": "shop_mysql.sql", "modelName": "shop"})
     assert response.status_code == 200, response.text
     body = response.json()

@@ -131,6 +131,9 @@ class SchemaSnapshot:
         schema: The schema (database) name, None when the source has none (SQLite).
         tables: The tables, by name.
         views: The views, as references only: they are not mapped.
+        unread: What the reader did not understand (a trigger, a procedure, an ``ALTER`` it does not read), each
+            a reference whose ``object`` is the start of the statement. Only a dump reports it: a live read
+            asks the database for tables, views and their constraints only.
         source: The source as a whole.
     """
     dialect: str
@@ -138,3 +141,4 @@ class SchemaSnapshot:
     tables: Tuple[TableInfo, ...]
     source: SourceRef
     views: Tuple[SourceRef, ...] = ()
+    unread: Tuple[SourceRef, ...] = ()

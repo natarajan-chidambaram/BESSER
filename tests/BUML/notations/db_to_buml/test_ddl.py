@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from besser.BUML.notations.db_to_buml import LossKind, LossLimit, SchemaSnapshot, db_to_buml, read_ddl, read_live
+from besser.BUML.notations.db_to_buml import DeviationKind, DeviationLimit, SchemaSnapshot, db_to_buml, read_ddl, read_live
 
 SHOP_MYSQL = (Path(__file__).parent / "shop_mysql.sql").read_text(encoding="utf-8")
 MYSQL_URL = os.environ.get("BESSER_TEST_MYSQL_URL")
@@ -56,7 +56,7 @@ def _content(value):
     """A snapshot without where each item was read, the schema name (a dump names none, SQLite says
     ``main``) and the names MySQL gives to unnamed constraints; a dump and a database differ in nothing else."""
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        skipped = ("source", "views", "schema")
+        skipped = ("source", "views", "unread", "schema")
         if type(value).__name__ in UNNAMED_IN_A_DUMP:
             skipped += ("name",)
         return {f.name: _spelling(f.name, _content(getattr(value, f.name))) for f in dataclasses.fields(value)
@@ -173,9 +173,9 @@ def test_a_dump_is_recovered_to_a_valid_model_and_trace():
     result = db_to_buml(SHOP_MYSQL, kind="ddl", model_name="shop", name="shop_mysql.sql")
     assert result.model.validate(raise_exception=False)["success"]
     assert result.trace.validate(raise_exception=False)["success"]
-    assert {(loss.kind, loss.source.object) for loss in result.losses} >= {
-        (LossKind.TYPE_DETAIL, "customer.id"), (LossKind.VIEW, "vip_customer")}
-    assert any(loss.source.line == 58 for loss in result.losses)  # a loss points at the line of the dump
+    assert {(deviation.kind, deviation.source.object) for deviation in result.deviations} >= {
+        (DeviationKind.TYPE_DETAIL, "customer.id"), (DeviationKind.VIEW, "vip_customer")}
+    assert any(deviation.source.line == 58 for deviation in result.deviations)  # a deviation points at the line of the dump
 
 
 @pytest.mark.parametrize("suffix", [".sqlite3", ".db3"])
@@ -199,9 +199,20 @@ def test_a_connection_string_can_come_from_an_environment_variable(tmp_path, mon
         read_live("env:BESSER_TEST_DB_URL")
 
 
-def test_a_loss_says_which_part_lacks_it():
+def test_a_deviation_says_which_part_lacks_it():
     result = db_to_buml(SHOP_MYSQL, kind="ddl", model_name="shop")
-    limit = {(loss.kind, loss.source.object): loss.limit for loss in result.losses}
-    assert limit[(LossKind.VIEW, "vip_customer")] == LossLimit.MODEL
-    assert limit[(LossKind.COMMENT, "customer.name")] == LossLimit.GENERATOR
-    assert limit[(LossKind.UNIQUE, "customer.unique(email)")] is None
+    limit = {(deviation.kind, deviation.source.object): deviation.limit for deviation in result.deviations}
+    assert limit[(DeviationKind.VIEW, "vip_customer")] == DeviationLimit.MODEL
+    assert limit[(DeviationKind.COMMENT, "customer.name")] == DeviationLimit.GENERATOR
+    assert limit[(DeviationKind.UNIQUE, "customer.unique(email)")] is None
+
+
+def test_a_statement_that_is_not_read_is_a_deviation_with_its_line():
+    result = db_to_buml(
+        "CREATE TABLE t (id INT PRIMARY KEY);\n"
+        "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET NEW.id = 1;\n"
+        "ALTER TABLE t ADD COLUMN extra INT;\n"
+        "CREATE INDEX ix ON missing (a);\n", kind="ddl", model_name="m")
+    unread = [deviation for deviation in result.deviations if deviation.kind == DeviationKind.NOT_READ]
+    assert [(deviation.source.line, deviation.limit) for deviation in unread] == [(2, None), (3, None), (4, None)]
+    assert "CREATE TRIGGER" in unread[0].source.object and "extra INT" in unread[1].source.object

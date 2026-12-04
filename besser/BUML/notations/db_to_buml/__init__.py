@@ -2,7 +2,7 @@
 
 >>> result = db_to_buml("sqlite:///shop.db")              # doctest: +SKIP
 >>> result = db_to_buml(dump_text, kind="ddl")            # doctest: +SKIP
->>> result.model, result.trace, result.losses              # doctest: +SKIP
+>>> result.model, result.trace, result.deviations              # doctest: +SKIP
 
 Three steps, each usable on its own: an extractor reads the schema into a
 :class:`SchemaSnapshot` (:func:`read_live` for a database, :func:`read_ddl` for a ``.sql`` dump), :func:`snapshot_to_buml` maps it to a model
@@ -21,7 +21,7 @@ from besser.BUML.metamodel.traceability import TraceModel
 from besser.BUML.notations.db_to_buml.extractors.ddl import read_ddl
 from besser.BUML.notations.db_to_buml.extractors.live import public_uri, read_live
 from besser.BUML.notations.db_to_buml.mapping import (
-    Loss, LossKind, LossLimit, Provenance, Recovery, Rule, element_id, map_column_type, snapshot_to_buml,
+    Deviation, DeviationKind, DeviationLimit, Provenance, Recovery, Rule, element_id, map_column_type, snapshot_to_buml,
 )
 from besser.BUML.notations.db_to_buml.snapshot import (
     CheckInfo, ColumnInfo, ForeignKeyInfo, IndexInfo, SchemaSnapshot, SourceRef, TableInfo, UniqueInfo,
@@ -31,7 +31,7 @@ from besser.utilities.provenance import get_besser_version
 
 __all__ = [
     "db_to_buml", "RecoveryResult", "read_live", "read_ddl", "public_uri", "snapshot_to_buml", "recovery_trace",
-    "map_column_type", "element_id", "Loss", "LossKind", "LossLimit", "Provenance", "Recovery", "Rule", "TOOL_NAME",
+    "map_column_type", "element_id", "Deviation", "DeviationKind", "DeviationLimit", "Provenance", "Recovery", "Rule", "TOOL_NAME",
     "SchemaSnapshot", "TableInfo", "ColumnInfo", "ForeignKeyInfo", "UniqueInfo", "IndexInfo", "CheckInfo",
     "SourceRef",
 ]
@@ -41,10 +41,10 @@ SOURCE_KINDS = ("live", "ddl")
 
 @dataclass(frozen=True)
 class RecoveryResult:
-    """A recovered model, its trace, what it lost and the snapshot it was mapped from."""
+    """A recovered model, its trace, what it deviates in and the snapshot it was mapped from."""
     model: DomainModel
     trace: TraceModel
-    losses: Tuple[Loss, ...]
+    deviations: Tuple[Deviation, ...]
     snapshot: SchemaSnapshot
 
 
@@ -73,4 +73,4 @@ def db_to_buml(source: str, *, kind: str = "live", model_name: Optional[str] = N
     recovery = snapshot_to_buml(snapshot, model_name)
     trace = recovery_trace(snapshot, recovery, actor_name=actor_name, tool_version=get_besser_version(),
                            started_at=started_at, ended_at=datetime.now(timezone.utc))
-    return RecoveryResult(recovery.model, trace, recovery.losses, snapshot)
+    return RecoveryResult(recovery.model, trace, recovery.deviations, snapshot)
