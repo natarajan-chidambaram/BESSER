@@ -622,6 +622,13 @@ Conversion
   allowlist as the models, restricted to the traceability metamodel, with the size caps of a whole project
   file (2 MB). The trace is best effort: a section that fails to load, or a file exported without its trace,
   gives ``trace: null`` and a ``warnings`` entry with code ``trace-not-imported``; the project imports
+- ``POST /reverse/db-to-domain-model`` -- The schema of a database or of a ``.sql`` dump to domain model JSON, same
+  response as ``/csv-to-domain-model``. Body: ``{"kind": "ddl", "source": "<the SQL text>", "dialect": "mysql"}`` or
+  ``{"kind": "live", "source": "mysql+pymysql://user:password@host:3306/database"}`` (``dialect``, ``name`` and
+  ``modelName`` are optional). Each thing the model cannot hold is a ``warnings`` entry
+  (``code``, ``message``, ``object``, ``line``, ``elementId``, ``limit``: ``model``, ``generator`` or null). A live import needs ``BESSER_DB_IMPORT_ALLOW_LIVE``
+  and a server URL: a file path, a ``sqlite:`` URL and ``env:NAME`` are refused. 400 for invalid input or a
+  failed connection (the URL is never echoed). See :doc:`buml_language/model_building/db_to_buml`.
 - ``POST /get-json-model-from-image`` -- Image to ClassDiagram JSON (requires OpenAI API key)
 - ``POST /get-json-model-from-kg`` -- **Deprecated.** Knowledge graph (TTL/RDF/JSON) to ClassDiagram JSON through OpenAI (requires an OpenAI API key). Use ``/kg/import-owl`` and ``/kg/to-class-diagram`` instead
 - ``POST /csv-to-domain-model`` -- CSV **or XLSX** files to domain model JSON (both extensions are accepted; XLSX needs ``openpyxl``)
@@ -1086,6 +1093,12 @@ demo token are on ``BackendSettings``; the rest are on the agent's
   process may run (Django's ``startproject`` / ``startapp``, the SQL
   generator's DDL script). Past it the child is killed and the request answers
   504. A blank, unparsable or non-positive value gives the default.
+
+**Database import** (``POST /reverse/db-to-domain-model``, read once at startup):
+
+- ``BESSER_DB_IMPORT_ALLOW_LIVE`` (off) -- Accept an import from a live database URL. Off by default, like
+  ``BESSER_LLM_ALLOW_CUSTOM_BASE_URL``: a hosted server should not connect to any address for anyone. Only the
+  local ``docker-compose.yml`` turns it on. Importing a ``.sql`` dump needs no setting.
 
 **SDMX import** (``POST /sdmx-to-domain-model``, read once at startup):
 

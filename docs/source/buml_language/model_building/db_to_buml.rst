@@ -1,0 +1,121 @@
+From an existing database to B-UML
+==================================
+
+BESSER can recover a :doc:`../model_types/structural` from the schema of a database it did not
+generate, and record where each recovered element came from as a
+:doc:`../model_types/traceability`. No LLM is involved: the mapping is deterministic, and the same
+schema always gives the same model, with the same element ids.
+
+.. code-block:: python
+
+    from besser.BUML.notations.db_to_buml import db_to_buml
+
+    result = db_to_buml("mysql+pymysql://user:password@localhost:3306/shop")
+    result.model      # the DomainModel
+    result.trace      # a TraceModel: one ModelExtraction, a link per recovered element
+    result.losses     # what the model cannot hold, each with where it was read
+
+The source is a SQLAlchemy database URL, or the path of a SQLite file (``.db``, ``.sqlite``,
+``.sqlite3`` or ``.db3``). ``env:NAME`` as the source reads the URL from the environment variable
+``NAME``, so that a password is not typed into a command line or a form.
+MySQL and SQLite are the databases this is written and tested for; another database that
+SQLAlchemy has a dialect and a driver for is read the same way, but is not tested. SQLite
+needs nothing more; MySQL needs ``pymysql``, installed with ``pip install besser[db]``. Only the
+default schema is read. A SQLite file is opened read-only: reading never creates or changes
+it, and a path that does not exist is an error, not an empty model.
+
+The URL is a credential: it is never logged or stored. The trace and the snapshot keep it
+without user name, password or query, and a driver error is redacted before it is logged or
+raised.
+
+A ``.sql`` dump
+---------------
+
+A dump is read with ``kind="ddl"``: the text is parsed (with `sqlglot <https://sqlglot.com>`_), never
+run, so no database is needed. It gives the same snapshot as a live read, so the mapping, the
+trace and the losses are the same; each item records the line of the dump it was read from.
+
+.. code-block:: python
+
+    result = db_to_buml(open("shop.sql").read(), kind="ddl", dialect="mysql", name="shop.sql")
+
+``CREATE TABLE`` (columns, keys, indexes, checks, comments, enumerations), ``CREATE [UNIQUE] INDEX``,
+``ALTER TABLE ... ADD`` of a constraint and ``CREATE VIEW`` are read. ``INSERT``, ``SET``, ``DROP``
+and the like are skipped; any other statement that could change the schema (a trigger, an
+``ALTER TABLE ... ADD COLUMN``) is logged at warning level and not read. The dialects are
+``mysql`` (tested), ``sqlite`` and ``postgresql``. A dump has no schema name, so the model is
+named by ``model_name``.
+
+Mapping rules
+-------------
+
+* A table becomes a class and a column an attribute of the matching primitive type
+  (``VARCHAR`` → ``str``, ``DECIMAL`` → ``float``, MySQL's ``TINYINT(1)`` → ``bool``). A
+  nullable column is an optional attribute, and the column of a single-column primary key is
+  the ``is_id`` attribute.
+* A column of an enumerated type is typed by an enumeration: one per named database type,
+  else one per column. A default naming one of its values becomes the attribute's default.
+* A foreign key becomes a binary association, and its columns are not attributes, a primary key
+  column that is also a foreign key included (a ``key_is_foreign`` loss: a generated table gets
+  its own ``id`` primary key and the key is an ordinary column). The end on the referencing class is ``0..1`` when the key
+  columns are nullable, else ``1..1``. The end on the referenced class is ``0..1`` when the key
+  columns are unique or are the primary key (one-to-one), else ``0..*``.
+* A link table (exactly two foreign keys and no other column) becomes a many-to-many
+  association named after the table, instead of a class.
+
+Element ids
+-----------
+
+Each element gets an id derived from its source, so a later read of the same schema matches
+elements by id: ``db:table:order``, ``db:column:order:customer_id``,
+``db:fk:order:customer_id`` (an association) and ``db:fk_end:order:customer_id:ref`` (its end),
+``db:link:order_product``, ``db:enum:status``. The ids use only the characters the web editor
+keeps (``[A-Za-z0-9_:-]``, at most 128): a name with other characters has them replaced and a
+hash of it appended.
+
+Losses
+------
+
+What the model cannot hold is not dropped silently: each item is a ``Loss`` of the result,
+with its kind, the source item and the id of the element it concerns, and a warning is logged.
+The kinds (``LossKind``) are a type detail (a length, a precision, ``UNSIGNED``), a type typed
+as a string (``JSON``, ``BLOB``, an unknown type), a server default, a composite or missing
+primary key, a primary key that is also a foreign key, a unique constraint, an index, a check, an ``ON DELETE`` / ``ON UPDATE`` action,
+a foreign key to a table that is not a class, a foreign key to a column that is not the
+primary key (``fk_target``), a comment the generators do not write (``comment``), a view, and an identifier renamed to be a valid B-UML name.
+A ``generated_name`` loss is a table or column the generators would name differently: they
+name a foreign key column after its association end plus ``_id``, make it one column, name a
+link table after the association in lower case and its columns after the association ends. A
+database migrated from the source to the generated schema would rename these columns.
+
+Each loss also has a ``limit``: ``model`` when B-UML cannot hold the item (a composite key, an index, an
+``ON DELETE`` action, a view), ``generator`` when the model can hold it or could, but the generators do not write it
+(a default, a comment, a generated name), and ``None`` when the cause is not decided (a unique constraint).
+
+Checking the round trip
+-----------------------
+
+Nothing missing from the loss list differs. ``fidelity.check_fidelity(source, regenerated, losses)``
+compares the source snapshot with a snapshot read back from the schema a generator wrote for the
+recovered model, and pairs each difference (a column, a type, a default, a key, a constraint, a
+view) with the loss that explains it. ``unexplained(...)`` returns those with none: each is a
+defect of the mapping, or a generator behaviour it does not record. The check imports no
+generator, so the caller regenerates and reads the result back. A SQLite file's foreign key actions
+(``ON DELETE``) are read only from table-level ``FOREIGN KEY`` clauses, which is what SQLAlchemy
+reflects.
+
+The trace
+---------
+
+``result.trace`` is a ``TraceModel`` with one ``ModelExtraction`` operation, performed by
+``actor_name`` (``"user"`` by default) with the ``db_to_buml`` ``ModelGenerator``. It reads one
+``CodeArtifact`` per database item (the schema, then each table and, under it, its columns,
+foreign keys, unique constraints, indexes and checks), whose content is the item as one line
+(``name VARCHAR(50) NOT NULL``). It writes one ``ModelArtifact`` per recovered element. Each
+trace link goes from a database item to an element recovered from it, with the mapping rule as
+``RuleEvidence`` (``db_to_buml:column->attribute``, ``db_to_buml:fk->association``...) and a
+confidence of 1.
+
+The three steps can also be run separately: ``read_live`` reads a schema into a
+``SchemaSnapshot``, ``snapshot_to_buml`` maps a snapshot, and ``recovery_trace`` builds the
+trace of a mapping.

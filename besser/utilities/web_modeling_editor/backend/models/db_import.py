@@ -1,0 +1,21 @@
+"""Request of the database import (``POST /reverse/db-to-domain-model``).
+
+``source`` is a ``SecretStr``: a connection URL carries a password, so Pydantic never renders it.
+"""
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field, SecretStr
+
+# A dump of a large database is a few MB; this bounds the text the server parses.
+MAX_DUMP_CHARS = 5_000_000
+
+
+class DbImportRequest(BaseModel):
+    """Import a class diagram from the schema of a database or of a ``.sql`` dump."""
+    kind: Literal["live", "ddl"] = Field(
+        ..., description="live: connect to a database (source is its URL); ddl: read a .sql dump (source is its text)")
+    source: SecretStr = Field(..., description="A database URL such as mysql+pymysql://user:pw@host/db, or the SQL text")
+    dialect: Literal["mysql", "sqlite", "postgresql"] = Field("mysql", description="Dialect of a dump (kind=ddl)")
+    name: str = Field("dump.sql", max_length=200, description="Name of the dump, kept in the trace (kind=ddl)")
+    modelName: Optional[str] = Field(None, max_length=100)

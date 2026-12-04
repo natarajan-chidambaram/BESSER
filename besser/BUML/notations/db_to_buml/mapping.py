@@ -1,0 +1,580 @@
+"""Map a :class:`SchemaSnapshot` to a B-UML :class:`DomainModel`, deterministically.
+
+The rules (ported from the editor's first database import):
+
+* A table becomes a class, a column an attribute typed by the matching primitive type, and
+  the column of a single-column primary key its ``is_id`` attribute.
+* A column of an enumerated type is typed by an :class:`Enumeration` (one per named database
+  type, else one per column), and a server default naming one of its values becomes the
+  attribute's default literal.
+* A foreign key becomes a binary association. Its columns are not attributes (unless they are
+  part of the primary key). The end on the referencing class is ``0..1`` when every key column
+  is nullable, else ``1..1``; the end on the referenced class is ``0..1`` when the key columns
+  are unique (one-to-one), else ``0..*``.
+* A link table (exactly two foreign keys and no other column) becomes a many-to-many
+  association instead of a class.
+
+Every element gets an id derived from its source (``db:table:orders``,
+``db:column:orders:customer_id``, ``db:fk:orders:customer_id``), so a later read of the same
+schema gives the same ids and a re-sync matches elements by id. The ids use only the
+characters the editor keeps (``[A-Za-z0-9_:-]``, at most 128).
+
+What the model cannot hold (a column length, a composite primary key, an index, an ON DELETE
+action, a view, a renamed identifier) is not dropped silently: each is a :class:`Loss` of the
+result, naming the element it concerns and where it was read.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from besser.BUML.metamodel.structural import (
+    UNLIMITED_MAX_MULTIPLICITY, BinaryAssociation, BooleanType, Class, DataType, DateTimeType, DateType,
+    DomainModel, Element, Enumeration, EnumerationLiteral, FloatType, IntegerType, Metadata, Multiplicity,
+    Property, StringType, TimeDeltaType, TimeType,
+)
+from besser.BUML.notations.db_to_buml.snapshot import (
+    ColumnInfo, ForeignKeyInfo, SchemaSnapshot, SourceRef, TableInfo,
+)
+from besser.utilities.identifiers import sanitize_identifier
+
+__all__ = ["Loss", "LossKind", "Provenance", "Recovery", "Rule", "snapshot_to_buml", "map_column_type",
+           "element_id"]
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MODEL_NAME = "db_model"
+# The editor drops a longer element id; see converters/element_ids.py.
+MAX_ELEMENT_ID_LENGTH = 128
+# Hex digits of the hash that keeps an id unique when characters are replaced or it is cut.
+_ID_HASH_LENGTH = 8
+_ID_SAFE = re.compile(r"[A-Za-z0-9_-]+")
+_ID_UNSAFE_CHAR = re.compile(r"[^A-Za-z0-9_-]")
+
+
+COMMENT_NOT_WRITTEN = "The comment is held by the model as a description, but the SQL generator does not write it."
+
+
+class LossKind:
+    """What a :class:`Loss` is about."""
+    TYPE_DETAIL = "type_detail"          # length, precision, UNSIGNED, collation
+    TYPE_FALLBACK = "type_fallback"      # an unknown or binary/JSON type typed as a string
+    DEFAULT = "default"                  # a server default that is not an enumeration value
+    COMPOSITE_KEY = "composite_key"      # a primary key of several columns: no is_id attribute
+    KEY_IS_FOREIGN = "key_is_foreign"    # a primary key column that is also a foreign key: the association holds it
+    NO_PRIMARY_KEY = "no_primary_key"
+    UNIQUE = "unique"                    # a unique constraint not read as a one-to-one key
+    INDEX = "index"
+    CHECK = "check"
+    FK_ACTION = "fk_action"              # ON DELETE / ON UPDATE
+    FK_SKIPPED = "fk_skipped"            # a foreign key to a table that is not a class
+    VIEW = "view"
+    RENAMED = "renamed"                  # an identifier B-UML does not accept, renamed
+    GENERATED_NAME = "generated_name"    # a table or column the generators would name differently
+    COMMENT = "comment"                  # a comment the model holds as a description and the generators do not write
+    FK_TARGET = "fk_target"              # a foreign key to a column that is not the referenced table's key
+
+
+class LossLimit:
+    """Which part of BESSER lacks what a :class:`Loss` is about."""
+    MODEL = "model"          # B-UML cannot hold it
+    GENERATOR = "generator"  # the model can hold it (or could), the generators do not write it
+
+
+# The usual limit of each kind. A kind missing here is undecided (for example a unique constraint, which
+# ``Property.is_external_id`` might hold): its losses say nothing rather than guess.
+_LIMIT_BY_KIND = {
+    LossKind.TYPE_DETAIL: LossLimit.MODEL, LossKind.TYPE_FALLBACK: LossLimit.MODEL,
+    LossKind.COMPOSITE_KEY: LossLimit.MODEL, LossKind.KEY_IS_FOREIGN: LossLimit.MODEL,
+    LossKind.NO_PRIMARY_KEY: LossLimit.MODEL, LossKind.INDEX: LossLimit.MODEL,
+    LossKind.FK_ACTION: LossLimit.MODEL, LossKind.FK_SKIPPED: LossLimit.MODEL,
+    LossKind.FK_TARGET: LossLimit.MODEL, LossKind.VIEW: LossLimit.MODEL, LossKind.RENAMED: LossLimit.MODEL,
+    LossKind.DEFAULT: LossLimit.GENERATOR, LossKind.COMMENT: LossLimit.GENERATOR,
+    LossKind.GENERATED_NAME: LossLimit.GENERATOR,
+}
+
+
+class Rule:
+    """The mapping rules, the evidence of the trace links they make."""
+    SCHEMA = "db_to_buml:schema->model"
+    TABLE = "db_to_buml:table->class"
+    COLUMN = "db_to_buml:column->attribute"
+    ENUM = "db_to_buml:enum_column->enumeration"
+    ENUM_VALUE = "db_to_buml:enum_value->literal"
+    FK = "db_to_buml:fk->association"
+    FK_END = "db_to_buml:fk->association_end"
+    FK_COLUMN = "db_to_buml:fk_column->association_end"
+    LINK_TABLE = "db_to_buml:link_table->association"
+    LINK_COLUMN = "db_to_buml:link_column->association_end"
+
+
+@dataclass(frozen=True)
+class Loss:
+    """Something of the source the model does not hold.
+
+    Attributes:
+        kind: A :class:`LossKind` value.
+        source: Where it was read.
+        detail: What was lost, for a person.
+        element_id: The id of the recovered element it concerns (None when nothing was recovered).
+        limit: A :class:`LossLimit` value: which part of BESSER lacks it (None when undecided).
+    """
+    kind: str
+    source: SourceRef
+    detail: str
+    element_id: Optional[str] = None
+    limit: Optional[str] = None
+
+
+@dataclass(frozen=True, eq=False)
+class Provenance:
+    """``element`` was recovered from ``source`` by ``rule`` (a :class:`Rule` value)."""
+    source: SourceRef
+    element: Element
+    rule: str
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """A mapped schema: the model, what it lost and where each element came from."""
+    model: DomainModel
+    losses: Tuple[Loss, ...]
+    provenance: Tuple[Provenance, ...]
+
+
+# ---------------------------------------------------------------------------------------------
+# Ids, names, types
+# ---------------------------------------------------------------------------------------------
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:_ID_HASH_LENGTH]
+
+
+def _id_part(text: str) -> str:
+    if _ID_SAFE.fullmatch(text):
+        return text
+    return f"{_ID_UNSAFE_CHAR.sub('_', text)}-{_hash(text)}"
+
+
+def element_id(kind: str, *parts: str) -> str:
+    """The id of a recovered element: ``db:<kind>:<part>:...``, editor-safe and at most 128 characters.
+
+    A part with other characters than ``[A-Za-z0-9_-]`` has them replaced and a hash of the
+    original appended, so two different names never share an id.
+    """
+    value = ":".join(("db", kind, *(_id_part(part) for part in parts)))
+    if len(value) > MAX_ELEMENT_ID_LENGTH:
+        value = f"{value[:MAX_ELEMENT_ID_LENGTH - _ID_HASH_LENGTH - 1]}-{_hash(value)}"
+    return value
+
+
+_TYPE_MAPPING: Dict[str, DataType] = {
+    "string": StringType, "varchar": StringType, "char": StringType, "text": StringType,
+    "character varying": StringType, "character": StringType, "nvarchar": StringType, "nchar": StringType,
+    "longtext": StringType, "mediumtext": StringType, "tinytext": StringType, "clob": StringType,
+    "int": IntegerType, "integer": IntegerType, "smallint": IntegerType, "bigint": IntegerType,
+    "tinyint": IntegerType, "mediumint": IntegerType, "serial": IntegerType, "bigserial": IntegerType,
+    "year": IntegerType,
+    "float": FloatType, "real": FloatType, "double": FloatType, "double precision": FloatType,
+    "numeric": FloatType, "decimal": FloatType,
+    "bool": BooleanType, "boolean": BooleanType,
+    "date": DateType, "time": TimeType, "interval": TimeDeltaType, "timedelta": TimeDeltaType,
+    "timestamp": DateTimeType, "timestamp without time zone": DateTimeType,
+    "timestamp with time zone": DateTimeType, "datetime": DateTimeType,
+}
+# Typed as a string, which keeps the value but not what the database knows of it.
+_STRING_STAND_INS = frozenset({
+    "json", "jsonb", "uuid", "xml", "set", "blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary",
+    "bytea",
+})
+_TYPE_MODIFIERS = frozenset({"unsigned", "signed", "zerofill"})
+_TYPE_ARGUMENTS = re.compile(r"\([^)]*\)")
+# Arguments that say nothing a B-UML type would hold (an INT display width).
+_ARGUMENT_FREE_TYPES = (IntegerType, BooleanType)
+
+
+@dataclass(frozen=True)
+class TypeMapping:
+    """The B-UML type of a column type, and what of the column type it does not hold."""
+    type: DataType
+    loss_kind: Optional[str] = None
+
+
+def map_column_type(type_text: str) -> TypeMapping:
+    """The primitive type of the database column type ``type_text`` (``VARCHAR(50)``, ``INT UNSIGNED``).
+
+    MySQL's ``TINYINT(1)``, which is what its ``BOOLEAN`` is, maps to a boolean. A type it
+    does not know maps to a string.
+    """
+    text = type_text.strip().lower()
+    arguments = _TYPE_ARGUMENTS.findall(text)
+    words = _TYPE_ARGUMENTS.sub(" ", text).split()
+    base_words = [word for word in words if word not in _TYPE_MODIFIERS]
+    base = " ".join(base_words)
+    if base in ("tinyint", "bool", "boolean") and arguments in ([], ["(1)"]) and base_words == words:
+        if base == "tinyint" and not arguments:
+            return TypeMapping(IntegerType)
+        return TypeMapping(BooleanType)
+    first = base_words[0] if base_words else ""
+    if base in _STRING_STAND_INS or first in _STRING_STAND_INS:
+        return TypeMapping(StringType, LossKind.TYPE_FALLBACK)
+    mapped = _TYPE_MAPPING.get(base) or _TYPE_MAPPING.get(first)
+    if mapped is None:
+        return TypeMapping(StringType, LossKind.TYPE_FALLBACK)
+    exact = base in _TYPE_MAPPING and base_words == words
+    if not exact or (arguments and mapped not in _ARGUMENT_FREE_TYPES):
+        return TypeMapping(mapped, LossKind.TYPE_DETAIL)
+    return TypeMapping(mapped)
+
+
+def _clean_default(raw: Optional[str]) -> Optional[str]:
+    """A server default as a bare value: ``'active'::student_status`` and ``'active'`` give ``active``."""
+    if raw is None:
+        return None
+    value = raw.strip().split("::", 1)[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value or None
+
+
+def _role_from_columns(columns: Sequence[str], fallback: str) -> str:
+    """A role name from a key column (``customer_id`` gives ``customer``), else ``fallback``."""
+    if len(columns) == 1:
+        stem = columns[0].lower()
+        if stem.endswith("_id"):
+            stem = stem[:-3]
+        elif stem.endswith("id") and len(stem) > 2:
+            stem = stem[:-2]
+        stem = stem.strip("_")
+        if stem:
+            return stem
+    return fallback.lower()
+
+
+def _unique_name(base: str, used: Set[str]) -> str:
+    """``base``, or ``base_2``, ``base_3``, ... when taken; recorded in ``used``."""
+    name, counter = base, 2
+    while name in used:
+        name, counter = f"{base}_{counter}", counter + 1
+    used.add(name)
+    return name
+
+
+# ---------------------------------------------------------------------------------------------
+# The mapping
+# ---------------------------------------------------------------------------------------------
+
+class _Mapper:
+    """One mapping of one snapshot: collects the model, the losses and the provenance."""
+
+    def __init__(self, snapshot: SchemaSnapshot):
+        self.snapshot = snapshot
+        self.losses: List[Loss] = []
+        self.provenance: List[Provenance] = []
+        self.classes: Dict[str, Class] = {}
+        self.enumerations: Dict[str, Enumeration] = {}
+        self.associations: List[BinaryAssociation] = []
+        self.type_names: Set[str] = set()
+        self.association_names: Set[str] = set()
+        self.member_names: Dict[str, Set[str]] = {}
+        self.tables: Dict[str, TableInfo] = {table.name: table for table in snapshot.tables}
+
+    # -- helpers --------------------------------------------------------------------------
+
+    def lose(self, kind: str, source: SourceRef, detail: str, element: Optional[Element] = None,
+             limit: Optional[str] = None):
+        self.losses.append(Loss(kind, source, detail, element.id if element is not None else None,
+                                limit or _LIMIT_BY_KIND.get(kind)))
+
+    def traced(self, element: Element, source: SourceRef, rule: str) -> Element:
+        self.provenance.append(Provenance(source, element, rule))
+        return element
+
+    def name(self, text: str, source: SourceRef) -> str:
+        """``text`` as a B-UML name; a change is a :attr:`LossKind.RENAMED` loss."""
+        name = sanitize_identifier(text, ascii_only=True)
+        if name != text:
+            self.lose(LossKind.RENAMED, source, f"{text!r} is named {name!r}.")
+        return name
+
+    # -- tables -----------------------------------------------------------------------------
+
+    def run(self, model_name: Optional[str]) -> Recovery:
+        tables = self.snapshot.tables
+        link_tables = {table.name for table in tables if _is_link_table(table)}
+        for table in tables:
+            if table.name not in link_tables:
+                self.table_class(table)
+        for table in tables:
+            if table.name not in link_tables:
+                for fk in table.foreign_keys:
+                    self.fk_association(table, fk, link_tables)
+        for table in tables:
+            if table.name in link_tables:
+                self.link_association(table)
+        for view in self.snapshot.views:
+            self.lose(LossKind.VIEW, view, f"View {view.object!r} is not mapped.")
+
+        source = self.snapshot.source
+        name = model_name or (self.name(self.snapshot.schema, source) if self.snapshot.schema else DEFAULT_MODEL_NAME)
+        model = DomainModel(name=name, types=set(self.classes.values()) | set(self.enumerations.values()),
+                            associations=set(self.associations))
+        model.id = element_id("schema", self.snapshot.schema or DEFAULT_MODEL_NAME)
+        self.traced(model, source, Rule.SCHEMA)
+        if self.losses:
+            logger.warning("The model recovered from %s does not hold %d item(s) of the schema (%s); "
+                           "they are listed as losses.", source.uri, len(self.losses),
+                           ", ".join(sorted({loss.kind for loss in self.losses})))
+        return Recovery(model, tuple(self.losses), tuple(self.provenance))
+
+    def table_class(self, table: TableInfo):
+        fk_columns = {column for fk in table.foreign_keys for column in fk.columns}
+        single_pk = table.primary_key[0] if len(table.primary_key) == 1 else None
+        cls = Class(name=_unique_name(self.name(table.name, table.source), self.type_names),
+                    metadata=Metadata(description=table.comment) if table.comment else None,
+                    id=element_id("table", table.name))
+        self.traced(cls, table.source, Rule.TABLE)
+        if cls.name.lower() != table.name:
+            self.lose(LossKind.GENERATED_NAME, table.source,
+                      f"A generated schema names the table of a class in lower case ({cls.name.lower()!r}), "
+                      f"not {table.name!r}.", cls)
+        members: Set[str] = set()
+        for column in table.columns:
+            # A foreign key column is the association. Kept as an attribute too, the generators would
+            # define the column twice (the model's validation warns), even when it is the primary key.
+            if column.name in fk_columns:
+                self.foreign_key_column_losses(column, cls)
+                continue
+            prop = self.attribute(table, column, is_id=column.name == single_pk, used=members)
+            cls.add_attribute(prop)
+        key_is_foreign = [column for column in table.primary_key if column in fk_columns]
+        if key_is_foreign:
+            self.lose(LossKind.KEY_IS_FOREIGN, table.source,
+                      f"Primary key column(s) {', '.join(key_is_foreign)} are also a foreign key: the association "
+                      f"holds them, so a generated table has its own `id` primary key and the foreign key is an "
+                      f"ordinary column (unique only if the association is one-to-one).", cls)
+        if len(table.primary_key) > 1:
+            self.lose(LossKind.COMPOSITE_KEY, table.source,
+                      f"Primary key ({', '.join(table.primary_key)}) has several columns, which B-UML cannot hold "
+                      f"as one id: a generated table gets its own `id` primary key, and nothing keeps "
+                      f"({', '.join(table.primary_key)}) unique.", cls)
+        elif not table.primary_key:
+            self.lose(LossKind.NO_PRIMARY_KEY, table.source, f"Table {table.name!r} has no primary key.", cls)
+        if table.comment:
+            self.lose(LossKind.COMMENT, table.source, COMMENT_NOT_WRITTEN, cls)
+        for unique in table.unique_constraints:
+            if not any(fk.columns == unique.columns for fk in table.foreign_keys):
+                self.lose(LossKind.UNIQUE, unique.source,
+                          f"Unique ({', '.join(unique.columns)}) is not held by the model.", cls)
+        for index in table.indexes:
+            self.lose(LossKind.INDEX, index.source, f"Index ({', '.join(index.columns)}) is not held by the model.",
+                      cls)
+        for check in table.checks:
+            self.lose(LossKind.CHECK, check.source, f"Check {check.sqltext} is not held by the model.", cls)
+        self.classes[table.name] = cls
+        self.member_names[table.name] = members
+
+    def foreign_key_column_losses(self, column: ColumnInfo, cls: Class):
+        """What a foreign key column held besides the key: the generators write the column from the association."""
+        mapping = map_column_type(column.type)
+        if mapping.loss_kind is not None:
+            self.lose(mapping.loss_kind, column.source,
+                      f"{column.type} is generated with the type of the referenced id, so its detail is not kept.",
+                      cls, LossLimit.GENERATOR)
+        if column.default is not None and column.default.strip().upper() != "NULL":
+            self.lose(LossKind.DEFAULT, column.source, f"Server default {column.default} is not held by the model.",
+                      cls)
+        if column.comment:
+            self.lose(LossKind.COMMENT, column.source, COMMENT_NOT_WRITTEN, cls)
+
+    def attribute(self, table: TableInfo, column: ColumnInfo, is_id: bool, used: Set[str]) -> Property:
+        enumeration = self.enumeration(table, column) if column.enum_values else None
+        default_value, losses = None, []
+        if enumeration is not None:
+            prop_type = enumeration
+            cleaned = _clean_default(column.default)
+            default_value = cleaned if cleaned in {lit.name for lit in enumeration.literals} else None  # the member name: what the generators read
+            losses.append((LossKind.TYPE_DETAIL, f"{column.type} is generated as a string column: the database "
+                                                 f"no longer rejects a value outside the enumeration.",
+                           LossLimit.GENERATOR))
+            if cleaned is not None and default_value is None:
+                losses.append((LossKind.DEFAULT, f"Default {column.default} is not a value of {enumeration.name}.",
+                               LossLimit.MODEL))
+            elif default_value is not None:
+                losses.append((LossKind.DEFAULT, f"Default {column.default} is held by the model, but the SQL "
+                                                 f"generator writes no defaults.", None))
+        else:
+            mapping = map_column_type(column.type)
+            prop_type = mapping.type
+            if mapping.loss_kind is not None:
+                losses.append((mapping.loss_kind, f"{column.type} is typed {prop_type.name}.", None))
+            if column.default is not None and column.default.strip().upper() != "NULL":
+                losses.append((LossKind.DEFAULT, f"Server default {column.default} is not held by the model.", None))
+        prop = Property(
+            name=_unique_name(self.name(column.name, column.source), used), type=prop_type,
+            is_id=is_id, is_optional=column.nullable and not is_id, default_value=default_value,
+            metadata=Metadata(description=column.comment) if column.comment else None,
+            id=element_id("column", table.name, column.name),
+        )
+        if column.comment:
+            losses.append((LossKind.COMMENT, COMMENT_NOT_WRITTEN, None))
+        for kind, detail, limit in losses:
+            self.lose(kind, column.source, detail, prop, limit)
+        return self.traced(prop, column.source, Rule.COLUMN)
+
+    def enumeration(self, table: TableInfo, column: ColumnInfo) -> Enumeration:
+        """The enumeration typing ``column``: shared by a named database type, else the column's own."""
+        key = column.enum_name or f"{table.name}.{column.name}"
+        enumeration = self.enumerations.get(key)
+        if enumeration is None:
+            display = column.enum_name or f"{table.name}_{column.name}"
+            id_parts = (column.enum_name,) if column.enum_name else (table.name, column.name)
+            enumeration = Enumeration(name=_unique_name(self.name(display, column.source), self.type_names),
+                                      id=element_id("enum", *id_parts))
+            literals, seen = [], set()
+            for value in column.enum_values:
+                name = self.name(value, column.source)
+                if name in seen:
+                    continue
+                seen.add(name)
+                literal = EnumerationLiteral(name=name, owner=enumeration,
+                                             id=element_id("literal", *id_parts, value))
+                literals.append(self.traced(literal, column.source, Rule.ENUM_VALUE))
+            enumeration.literals = set(literals)
+            # The database's value order, which the editor converter renders in.
+            enumeration._ordered_literals = literals
+            self.enumerations[key] = enumeration
+        return self.traced(enumeration, column.source, Rule.ENUM)
+
+    # -- associations -----------------------------------------------------------------------
+
+    def fk_association(self, table: TableInfo, fk: ForeignKeyInfo, link_tables: Set[str]):
+        target_table = fk.referred_table
+        source_class = self.classes[table.name]
+        if target_table in link_tables or target_table not in self.classes:
+            self.lose(LossKind.FK_SKIPPED, fk.source,
+                      f"Foreign key ({', '.join(fk.columns)}) references {target_table!r}, which is not a class.",
+                      source_class)
+            return
+        target_class = self.classes[target_table]
+        by_name = {column.name: column for column in table.columns}
+        nullable = all(by_name[c].nullable if c in by_name else True for c in fk.columns)
+        unique = _columns_unique(table, fk.columns)
+        fk_id = element_id("fk", table.name, *fk.columns)
+        end_id = ("fk_end", table.name, *fk.columns)
+
+        role = _role_from_columns(fk.columns, target_table)
+        # The end typed by the referenced class lives on the referencing class, and back.
+        to_target = Property(
+            name=_unique_name(self.name(role, fk.source), self.member_names[table.name]), type=target_class,
+            multiplicity=Multiplicity(0, 1) if nullable else Multiplicity(1, 1), id=element_id(*end_id, "ref"))
+        to_source = Property(
+            name=_unique_name(self.name(f"{table.name.lower()}_list", fk.source), self.member_names[target_table]),
+            type=source_class,
+            multiplicity=Multiplicity(0, 1) if unique else Multiplicity(0, UNLIMITED_MAX_MULTIPLICITY),
+            id=element_id(*end_id, "back"))
+        base = f"{table.name}_{'_'.join(fk.columns) or target_table}_{target_table}_fk"
+        association = BinaryAssociation(
+            name=_unique_name(self.name(base, fk.source), self.association_names), ends={to_target, to_source},
+            id=fk_id)
+        self.associations.append(self.traced(association, fk.source, Rule.FK))
+        self.traced(to_target, fk.source, Rule.FK_END)
+        self.traced(to_source, fk.source, Rule.FK_END)
+        for column in fk.columns:
+            if column in by_name:
+                self.traced(to_target, by_name[column].source, Rule.FK_COLUMN)
+        self.generated_foreign_key(fk, to_target.name, target_table, association)
+        actions = [f"ON {verb} {action}" for verb, action in (("DELETE", fk.on_delete), ("UPDATE", fk.on_update))
+                   if action]
+        if actions:
+            self.lose(LossKind.FK_ACTION, fk.source, f"{' '.join(actions)} is not held by the model.", association)
+
+    def generated_foreign_key(self, fk: ForeignKeyInfo, end_name: str, target_table: str, association):
+        """Record how the generators' foreign key column differs from ``fk``.
+
+        They name it after the association end plus ``_id``, make it one column, and point it at the
+        referenced table's id (``structural_utils.get_foreign_keys`` and the SQLAlchemy template).
+        """
+        generated = f"{end_name}_id"
+        if len(fk.columns) > 1:
+            self.lose(LossKind.GENERATED_NAME, fk.source,
+                      f"Foreign key ({', '.join(fk.columns)}) has several columns: a generated schema has the one "
+                      f"column {generated!r} to the id of {target_table!r}, so they are not kept.", association)
+        elif fk.columns and fk.columns[0] != generated:
+            self.lose(LossKind.GENERATED_NAME, fk.source,
+                      f"A generated schema names a foreign key column after the association end plus '_id' "
+                      f"({generated!r}), so it has no column {fk.columns[0]!r}: a migration from this database "
+                      f"would rename the column.", association)
+        key = self.tables[target_table].primary_key
+        if len(fk.columns) == 1 and tuple(fk.referred_columns) != key:
+            self.lose(LossKind.FK_TARGET, fk.source,
+                      f"Foreign key {fk.columns[0]!r} references {target_table}.{', '.join(fk.referred_columns)}, "
+                      f"which is not the primary key: a generated column references the id of {target_table!r}.",
+                      association)
+
+    def link_association(self, table: TableInfo):
+        fk_a, fk_b = table.foreign_keys
+        table_a, table_b = fk_a.referred_table, fk_b.referred_table
+        if table_a not in self.classes or table_b not in self.classes:
+            self.lose(LossKind.FK_SKIPPED, table.source,
+                      f"Link table {table.name!r} references a table that is not a class.")
+            return
+        class_a, class_b = self.classes[table_a], self.classes[table_b]
+        role_a = _role_from_columns(fk_a.columns, table_a)
+        role_b = _role_from_columns(fk_b.columns, table_b)
+        many = Multiplicity(0, UNLIMITED_MAX_MULTIPLICITY)
+        link_id = element_id("link", table.name)
+        on_a = Property(name=_unique_name(self.name(role_b, table.source), self.member_names[table_a]), type=class_b,
+                        multiplicity=many, id=element_id("link_end", table.name, "a"))
+        on_b = Property(name=_unique_name(self.name(role_a, table.source), self.member_names[table_b]), type=class_a,
+                        multiplicity=many, id=element_id("link_end", table.name, "b"))
+        # Named as the link table, so a generated link table keeps its name; "_m2m" only avoids a class of that name.
+        base = table.name if table.name not in self.type_names else f"{table.name}_m2m"
+        association = BinaryAssociation(
+            name=_unique_name(self.name(base, table.source), self.association_names),
+            ends={on_a, on_b}, id=link_id)
+        self.associations.append(self.traced(association, table.source, Rule.LINK_TABLE))
+        self.traced(on_a, fk_b.source, Rule.LINK_COLUMN)
+        self.traced(on_b, fk_a.source, Rule.LINK_COLUMN)
+        if association.name.lower() != table.name:
+            self.lose(LossKind.GENERATED_NAME, table.source,
+                      f"A generated schema names a link table after the association in lower case "
+                      f"({association.name.lower()!r}), not {table.name!r}.", association)
+        for fk, end in ((fk_a, on_b), (fk_b, on_a)):  # the end typed by the table the key references
+            if len(fk.columns) != 1 or fk.columns[0] != end.name:
+                self.lose(LossKind.GENERATED_NAME, fk.source,
+                          f"A generated link table names its columns after the association ends ({end.name!r}), "
+                          f"so it has no column ({', '.join(fk.columns)}): a migration from this database "
+                          f"would rename the column.", association)
+        for column in table.columns:
+            self.traced(association, column.source, Rule.LINK_COLUMN)
+        for fk in (fk_a, fk_b):
+            actions = [f"ON {verb} {action}" for verb, action in (("DELETE", fk.on_delete), ("UPDATE", fk.on_update))
+                       if action]
+            if actions:
+                self.lose(LossKind.FK_ACTION, fk.source, f"{' '.join(actions)} is not held by the model.", association)
+
+
+def _is_link_table(table: TableInfo) -> bool:
+    """A table of exactly two foreign keys and no other column: a many-to-many link."""
+    if len(table.foreign_keys) != 2:
+        return False
+    fk_columns = {column for fk in table.foreign_keys for column in fk.columns}
+    return all(column.name in fk_columns for column in table.columns)
+
+
+def _columns_unique(table: TableInfo, columns: Iterable[str]) -> bool:
+    """True when ``columns`` are a unique constraint or the whole primary key (a one-to-one key)."""
+    wanted = set(columns)
+    if any(set(unique.columns) == wanted for unique in table.unique_constraints):
+        return True
+    return bool(table.primary_key) and set(table.primary_key) == wanted
+
+
+def snapshot_to_buml(snapshot: SchemaSnapshot, model_name: Optional[str] = None) -> Recovery:
+    """Map ``snapshot`` to a domain model (named ``model_name``, else after the schema)."""
+    return _Mapper(snapshot).run(model_name)

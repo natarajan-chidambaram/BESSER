@@ -8,3 +8,4 @@ from .sdmx_reverse import custom_urls_allowed as custom_urls_allowed
 from .sdmx_reverse import sdmx_import_slots as sdmx_import_slots
 from .sdmx_reverse import sdmx_providers as sdmx_providers
 from .sdmx_reverse import sdmx_to_domain_model as sdmx_to_domain_model
+from .db_reverse import db_to_domain_model as db_to_domain_model
