@@ -73,7 +73,7 @@ elements by id: ``db:table:order``, ``db:column:order:customer_id``,
 keeps (``[A-Za-z0-9_:-]``, at most 128): a name with other characters has them replaced and a
 hash of it appended.
 
-Deviations
+----------
 ------
 
 What the model cannot hold is not dropped silently: each item is a ``Deviation`` of the result,
