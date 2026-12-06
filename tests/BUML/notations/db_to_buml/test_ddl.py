@@ -216,3 +216,17 @@ def test_a_statement_that_is_not_read_is_a_deviation_with_its_line():
     unread = [deviation for deviation in result.deviations if deviation.kind == DeviationKind.NOT_READ]
     assert [(deviation.source.line, deviation.limit) for deviation in unread] == [(2, None), (3, None), (4, None)]
     assert "CREATE TRIGGER" in unread[0].source.object and "extra INT" in unread[1].source.object
+
+
+def test_a_nullable_column_that_becomes_mandatory_is_not_explained_by_an_unrelated_deviation():
+    """The table has a renamed foreign key (a deviation of its own); that must not explain a changed nullability."""
+    from besser.BUML.notations.db_to_buml.fidelity import check_fidelity, unexplained
+    source = ("CREATE TABLE p (id INT PRIMARY KEY);"
+              "CREATE TABLE c (id INT PRIMARY KEY, email VARCHAR(10) UNIQUE, parent INT, "
+              "FOREIGN KEY (parent) REFERENCES p (id));")
+    regenerated = ("CREATE TABLE p (id INTEGER NOT NULL PRIMARY KEY);"
+                   "CREATE TABLE c (id INTEGER NOT NULL PRIMARY KEY, email VARCHAR(255) NOT NULL UNIQUE, "
+                   "parent_id INTEGER, FOREIGN KEY (parent_id) REFERENCES p (id));")
+    result = db_to_buml(source, kind="ddl", model_name="m")
+    found = unexplained(check_fidelity(result.snapshot, read_ddl(regenerated, "sqlite"), result.deviations))
+    assert [(d.kind, d.object) for d in found] == [("nullable_changed", "c.email")]

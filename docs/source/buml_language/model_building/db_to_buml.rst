@@ -82,7 +82,8 @@ The kinds (``DeviationKind``) are a type detail (a length, a precision, ``UNSIGN
 as a string (``JSON``, ``BLOB``, an unknown type), a server default, a composite or missing
 primary key, a primary key that is also a foreign key, a unique constraint, an index, a check, an ``ON DELETE`` / ``ON UPDATE`` action,
 a foreign key to a table that is not a class, a foreign key to a column that is not the
-primary key (``fk_target``), a comment the generators do not write (``comment``), a view, an identifier renamed to be a valid B-UML name,
+primary key (``fk_target``), a comment the generators do not write (``comment``), a view, a nullable column the model can only hold as mandatory (``nullable_lost``: an attribute that is unique through
+``is_external_id`` cannot be optional in the editor), an identifier renamed to be a valid B-UML name,
 and a statement of a dump the reader does not understand, such as a trigger or a procedure (``not_read``, with its line).
 A live read reports none of the last kind: it asks the database for tables, views and their constraints only.
 A ``generated_name`` deviation is a table or column the generators would name differently: they
@@ -90,7 +91,7 @@ name a foreign key column after its association end plus ``_id``, make it one co
 link table after the association in lower case and its columns after the association ends. A
 database migrated from the source to the generated schema would rename these columns.
 
-Each deviation also has a ``limit``: ``model`` when B-UML cannot hold the item (a composite key, an index, an
+Each deviation also has a ``limit``: ``model`` when B-UML cannot hold the item (a composite key, a nullable unique column, an index, an
 ``ON DELETE`` action, a view), ``generator`` when the model can hold it or could, but the generators do not write it
 (a default, a comment, a generated name), and ``None`` when the cause is not decided (a unique constraint).
 
@@ -121,3 +122,6 @@ confidence of 1.
 The three steps can also be run separately: ``read_live`` reads a schema into a
 ``SchemaSnapshot``, ``snapshot_to_buml`` maps a snapshot, and ``recovery_trace`` builds the
 trace of a mapping.
+
+The web editor's import returns this trace (as the trace file JSON) with the diagram, and the new project records
+it as the start of its trace: the Traceability page shows it as a *Recovered from a source* operation.

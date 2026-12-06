@@ -622,8 +622,8 @@ Conversion
   allowlist as the models, restricted to the traceability metamodel, with the size caps of a whole project
   file (2 MB). The trace is best effort: a section that fails to load, or a file exported without its trace,
   gives ``trace: null`` and a ``warnings`` entry with code ``trace-not-imported``; the project imports
-- ``POST /reverse/db-to-domain-model`` -- The schema of a database or of a ``.sql`` dump to domain model JSON, same
-  response as ``/csv-to-domain-model``. Body: ``{"kind": "ddl", "source": "<the SQL text>", "dialect": "mysql"}`` or
+- ``POST /reverse/db-to-domain-model`` -- The schema of a database or of a ``.sql`` dump to domain model JSON, the response of
+  ``/csv-to-domain-model`` plus ``trace``: the trace file (one ``ModelExtraction``, a link from each database item to the element recovered from it) for the editor to merge into the project trace. Body: ``{"kind": "ddl", "source": "<the SQL text>", "dialect": "mysql"}`` or
   ``{"kind": "live", "source": "mysql+pymysql://user:password@host:3306/database"}`` (``dialect``, ``name`` and
   ``modelName`` are optional). Each thing the model cannot hold is a ``warnings`` entry
   (``code``, ``message``, ``object``, ``line``, ``elementId``, ``limit``: ``model``, ``generator`` or null). A live import needs ``BESSER_DB_IMPORT_ALLOW_LIVE``

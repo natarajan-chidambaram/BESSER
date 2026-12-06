@@ -78,6 +78,7 @@ class DeviationKind:
     COMMENT = "comment"                  # a comment the model holds as a description and the generators do not write
     NOT_READ = "not_read"                # a statement of the dump the reader does not understand (a trigger, a procedure)
     FK_TARGET = "fk_target"              # a foreign key to a column that is not the referenced table's key
+    NULLABLE_LOST = "nullable_lost"      # a nullable column the model can only hold as mandatory (a unique attribute)
 
 
 class DeviationLimit:
@@ -94,6 +95,7 @@ _LIMIT_BY_KIND = {
     DeviationKind.NO_PRIMARY_KEY: DeviationLimit.MODEL, DeviationKind.INDEX: DeviationLimit.MODEL,
     DeviationKind.FK_ACTION: DeviationLimit.MODEL, DeviationKind.FK_SKIPPED: DeviationLimit.MODEL,
     DeviationKind.FK_TARGET: DeviationLimit.MODEL, DeviationKind.VIEW: DeviationLimit.MODEL, DeviationKind.RENAMED: DeviationLimit.MODEL,
+    DeviationKind.NULLABLE_LOST: DeviationLimit.MODEL,
     DeviationKind.DEFAULT: DeviationLimit.GENERATOR, DeviationKind.COMMENT: DeviationLimit.GENERATOR,
     DeviationKind.GENERATED_NAME: DeviationLimit.GENERATOR,
 }

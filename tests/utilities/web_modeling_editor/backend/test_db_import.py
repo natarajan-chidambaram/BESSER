@@ -54,3 +54,16 @@ def test_a_failed_connection_does_not_echo_the_url(client, monkeypatch):
     monkeypatch.setattr(get_settings(), "db_import_allow_live", True)
     response = client.post(URL, json={"kind": "live", "source": "mysql+pymysql://u:hunter2@127.0.0.1:1/shop"})
     assert response.status_code == 400 and "hunter2" not in response.text
+
+
+def test_the_response_carries_the_trace_of_the_recovery(client):
+    body = client.post(URL, json={"kind": "ddl", "source": SHOP, "name": "shop_mysql.sql", "modelName": "shop"}).json()
+    trace = body["trace"]
+    assert [op["type"] for op in trace["operations"]] == ["ModelExtraction"]
+    assert trace["traceLinks"]
+    assert all(link["evidence"][0]["type"] == "RuleEvidence" for link in trace["traceLinks"])
+    # every recovered attribute is linked from the database column it came from
+    targets = {a["id"]: a["elementId"] for a in trace["artifacts"] if "elementId" in a}
+    linked = {targets[link["targetId"]] for link in trace["traceLinks"]}
+    assert "db:column:customer:email" in linked
+    assert "db:column:customer:email" in body["model"]["elements"]

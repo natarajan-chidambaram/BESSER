@@ -3,9 +3,11 @@
 ``source`` is a ``SecretStr``: a connection URL carries a password, so Pydantic never renders it.
 """
 
-from typing import Literal, Optional
+from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, Field, SecretStr
+
+from besser.utilities.web_modeling_editor.backend.models.responses import DiagramExportResponse
 
 # A dump of a large database is a few MB; this bounds the text the server parses.
 MAX_DUMP_CHARS = 5_000_000
@@ -19,3 +21,10 @@ class DbImportRequest(BaseModel):
     dialect: Literal["mysql", "sqlite", "postgresql"] = Field("mysql", description="Dialect of a dump (kind=ddl)")
     name: str = Field("dump.sql", max_length=200, description="Name of the dump, kept in the trace (kind=ddl)")
     modelName: Optional[str] = Field(None, max_length=100)
+
+
+class DbImportResponse(DiagramExportResponse):
+    """The recovered class diagram, its deviations (``warnings``) and the trace of the recovery."""
+    trace: Dict[str, Any] = Field(
+        ..., description="Trace file (the frontend's TraceFile): one ModelExtraction from the database items to the "
+                         "recovered elements. A fragment: the editor merges it into the project's trace.")

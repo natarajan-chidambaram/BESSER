@@ -16,6 +16,9 @@ from besser.BUML.metamodel.structural import DomainModel
 from besser.BUML.notations.db_to_buml import db_to_buml
 from besser.utilities.secret_redaction import sanitize_config
 from besser.utilities.web_modeling_editor.backend.models.db_import import DbImportRequest
+from besser.utilities.web_modeling_editor.backend.services.converters.buml_to_json.trace_converter import (
+    trace_buml_to_json,
+)
 from besser.utilities.web_modeling_editor.backend.services.exceptions import ConversionError
 from besser.utilities.web_modeling_editor.backend.settings import get_settings
 
@@ -29,8 +32,8 @@ def _check_live_url(url: str) -> None:
                               "mysql+pymysql://user:password@host:3306/database.")
 
 
-def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict[str, Any]]]:
-    """The recovered model and its deviations, each as a ``warnings`` entry of the response."""
+def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict[str, Any]], Dict[str, Any]]:
+    """The recovered model, its deviations (each a ``warnings`` entry of the response) and the trace file JSON."""
     source = request.source.get_secret_value()
     if request.kind == "live":
         if not get_settings().db_import_allow_live:
@@ -49,4 +52,4 @@ def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict
     warnings = [{"code": deviation.kind, "message": deviation.detail, "object": deviation.source.object,
                  "line": deviation.source.line, "elementId": deviation.element_id,
                  "limit": deviation.limit} for deviation in result.deviations]
-    return result.model, warnings
+    return result.model, warnings, trace_buml_to_json(result.trace)

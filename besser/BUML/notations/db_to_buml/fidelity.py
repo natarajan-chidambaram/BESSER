@@ -167,7 +167,7 @@ def _compare_column(table: TableInfo, column: ColumnInfo, other: ColumnInfo, str
         yield ("primary_key_changed", table.name, obj, f"primary key: {in_key} -> {other_in_key}", structural)
     if column.nullable != other.nullable:
         yield ("nullable_changed", table.name, obj, f"nullable: {column.nullable} -> {other.nullable}",
-               structural)
+               _kinds(DeviationKind.NULLABLE_LOST, obj))
     if _canonical_type(column.type) != _canonical_type(other.type):
         yield ("type_changed", table.name, obj, f"{column.type} -> {other.type}", _kinds(_TYPE_DEVIATIONS, obj))
     if (column.default or None) != (other.default or None):
