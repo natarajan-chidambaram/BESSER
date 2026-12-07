@@ -1,0 +1,92 @@
+"""POST /besser_api/reverse/resync: the source read again, merged into the model the user has edited."""
+
+import copy
+from pathlib import Path
+
+COUPON_TABLE = "\nCREATE TABLE coupon (id INT PRIMARY KEY, code VARCHAR(10));\n"
+IMPORT = "/besser_api/reverse/db-to-domain-model"
+RESYNC = "/besser_api/reverse/resync"
+SHOP = (Path(__file__).parents[3] / "BUML" / "notations" / "db_to_buml" / "shop_mysql.sql").read_text(encoding="utf-8")
+
+
+def _import(client, sql=SHOP):
+    response = client.post(IMPORT, json={"kind": "ddl", "source": sql, "name": "shop.sql", "modelName": "shop"})
+    assert response.status_code == 200, response.text
+    return response.json()["model"]
+
+
+def _resync(client, base, ours, sql):
+    response = client.post(RESYNC, json={"kind": "ddl", "source": sql, "name": "shop.sql", "modelName": "shop",
+                                         "base": base, "ours": ours})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _names(model):
+    return {e["name"] for e in model["elements"].values() if e.get("type") == "Class"}
+
+
+def test_an_unchanged_source_returns_the_users_diagram_untouched(client):
+    base = _import(client)
+    ours = copy.deepcopy(base)
+    ours["elements"]["db:table:tag"]["name"] = "label_set"
+    body = _resync(client, base, ours, SHOP)
+    assert body["unchanged"] and body["changes"] == [] and body["conflicts"] == []
+    assert body["model"]["elements"]["db:table:tag"]["name"] == "label_set"
+
+
+def test_a_table_added_to_the_source_arrives_and_the_users_edit_stays(client):
+    base = _import(client)
+    ours = copy.deepcopy(base)
+    ours["elements"]["db:table:tag"]["name"] = "label_set"
+    body = _resync(client, base, ours, SHOP + "\nCREATE TABLE coupon (id INT PRIMARY KEY, code VARCHAR(10));\n")
+    assert {c["elementId"] for c in body["changes"]} == {
+        "db:table:coupon", "db:column:coupon:id", "db:column:coupon:code"}
+    assert "coupon" in _names(body["model"])
+    assert body["model"]["elements"]["db:table:tag"]["name"] == "label_set"
+    assert body["conflicts"] == []
+
+
+def test_both_sides_changing_the_same_attribute_differently_is_a_conflict_and_the_users_version_is_kept(client):
+    base = _import(client)
+    ours = copy.deepcopy(base)
+    ours["elements"]["db:column:tag:label"]["name"] = "title"
+    source = SHOP.replace("label VARCHAR(30) NOT NULL", "label INT NOT NULL", 1)
+    assert source != SHOP
+    # the source changes the type, the user the name: different fields, so they merge without a conflict
+    body = _resync(client, base, ours, source)
+    merged = body["model"]["elements"]["db:column:tag:label"]
+    assert merged["name"] == "title" and body["conflicts"] == []
+    # both change the name
+    renamed = copy.deepcopy(base)
+    renamed["elements"]["db:column:tag:label"]["name"] = "caption"
+    theirs_ours = copy.deepcopy(base)
+    theirs_ours["elements"]["db:column:tag:label"]["name"] = "title"
+    body = _resync(client, renamed, theirs_ours, source)  # base names it caption: the source's name differs from base
+    assert [c["elementId"] for c in body["conflicts"]] == ["db:column:tag:label"]
+    assert body["model"]["elements"]["db:column:tag:label"]["name"] == "title"
+
+
+def test_origins_mark_user_edits_manual_and_the_rest_source(client):
+    base = _import(client)
+    ours = copy.deepcopy(base)
+    ours["elements"]["db:table:tag"]["name"] = "label_set"
+    body = _resync(client, base, ours, SHOP + COUPON_TABLE)
+    assert body["origins"]["db:table:tag"] == "manual"
+    assert body["origins"]["db:table:customer"] == "source"
+
+
+def test_a_table_added_to_the_source_comes_with_its_create_statement(client):
+    base = _import(client)
+    body = _resync(client, base, copy.deepcopy(base),
+                   SHOP + COUPON_TABLE)
+    assert 'CREATE TABLE "coupon"' in body["migration"]
+
+
+def test_the_new_recovery_is_returned_as_the_next_base_not_the_users_diagram(client):
+    base = _import(client)
+    ours = copy.deepcopy(base)
+    ours["elements"]["db:table:tag"]["name"] = "label_set"
+    body = _resync(client, base, ours, SHOP + COUPON_TABLE)
+    assert "coupon" in _names(body["recovery"])
+    assert body["recovery"]["elements"]["db:table:tag"]["name"] == "tag"

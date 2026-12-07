@@ -346,7 +346,7 @@ class _Mapper:
         self.traced(cls, table.source, Rule.TABLE)
         if cls.name.lower() != table.name:
             self.deviate(DeviationKind.GENERATED_NAME, table.source,
-                      f"A generated schema names the table of a class in lower case ({cls.name.lower()!r}), "
+                      f"The SQL generator names the table of a class in lower case ({cls.name.lower()!r}), "
                       f"not {table.name!r}.", cls)
         members: Set[str] = set()
         for column in table.columns:
@@ -361,12 +361,12 @@ class _Mapper:
         if key_is_foreign:
             self.deviate(DeviationKind.KEY_IS_FOREIGN, table.source,
                       f"Primary key column(s) {', '.join(key_is_foreign)} are also a foreign key: the association "
-                      f"holds them, so a generated table has its own `id` primary key and the foreign key is an "
+                      f"holds them, so the SQL generator gives the table its own `id` primary key and the foreign key is an "
                       f"ordinary column (unique only if the association is one-to-one).", cls)
         if len(table.primary_key) > 1:
             self.deviate(DeviationKind.COMPOSITE_KEY, table.source,
                       f"Primary key ({', '.join(table.primary_key)}) has several columns, which B-UML cannot hold "
-                      f"as one id: a generated table gets its own `id` primary key, and nothing keeps "
+                      f"as one id: the SQL generator gives the table its own `id` primary key, and nothing keeps "
                       f"({', '.join(table.primary_key)}) unique.", cls)
         elif not table.primary_key:
             self.deviate(DeviationKind.NO_PRIMARY_KEY, table.source, f"Table {table.name!r} has no primary key.", cls)
@@ -389,7 +389,7 @@ class _Mapper:
         mapping = map_column_type(column.type)
         if mapping.deviation_kind is not None:
             self.deviate(mapping.deviation_kind, column.source,
-                      f"{column.type} is generated with the type of the referenced id, so its detail is not kept.",
+                      f"{column.type} is written by the SQL generator with the type of the referenced id, so its detail is not kept.",
                       cls, DeviationLimit.GENERATOR)
         if column.default is not None and column.default.strip().upper() != "NULL":
             self.deviate(DeviationKind.DEFAULT, column.source, f"Server default {column.default} is not held by the model.",
@@ -404,15 +404,15 @@ class _Mapper:
             prop_type = enumeration
             cleaned = _clean_default(column.default)
             default_value = cleaned if cleaned in {lit.name for lit in enumeration.literals} else None  # the member name: what the generators read
-            deviations.append((DeviationKind.TYPE_DETAIL, f"{column.type} is generated as a string column: the database "
+            deviations.append((DeviationKind.TYPE_DETAIL, f"{column.type} is written by the SQL generator as a string column: the database "
                                                  f"no longer rejects a value outside the enumeration.",
                            DeviationLimit.GENERATOR))
             if cleaned is not None and default_value is None:
                 deviations.append((DeviationKind.DEFAULT, f"Default {column.default} is not a value of {enumeration.name}.",
                                DeviationLimit.MODEL))
             elif default_value is not None:
-                deviations.append((DeviationKind.DEFAULT, f"Default {column.default} is held by the model, but the SQL "
-                                                 f"generator writes no defaults.", None))
+                deviations.append((DeviationKind.DEFAULT, f"Default {column.default} is held by the model, but the "
+                                                 f"SQL generator writes no defaults.", None))
         else:
             mapping = map_column_type(column.type)
             prop_type = mapping.type
@@ -508,18 +508,18 @@ class _Mapper:
         generated = f"{end_name}_id"
         if len(fk.columns) > 1:
             self.deviate(DeviationKind.GENERATED_NAME, fk.source,
-                      f"Foreign key ({', '.join(fk.columns)}) has several columns: a generated schema has the one "
+                      f"Foreign key ({', '.join(fk.columns)}) has several columns: the SQL generator writes the one "
                       f"column {generated!r} to the id of {target_table!r}, so they are not kept.", association)
         elif fk.columns and fk.columns[0] != generated:
             self.deviate(DeviationKind.GENERATED_NAME, fk.source,
-                      f"A generated schema names a foreign key column after the association end plus '_id' "
+                      f"The SQL generator names a foreign key column after the association end plus '_id' "
                       f"({generated!r}), so it has no column {fk.columns[0]!r}: a migration from this database "
                       f"would rename the column.", association)
         key = self.tables[target_table].primary_key
         if len(fk.columns) == 1 and tuple(fk.referred_columns) != key:
             self.deviate(DeviationKind.FK_TARGET, fk.source,
                       f"Foreign key {fk.columns[0]!r} references {target_table}.{', '.join(fk.referred_columns)}, "
-                      f"which is not the primary key: a generated column references the id of {target_table!r}.",
+                      f"which is not the primary key: the SQL generator's column references the id of {target_table!r}.",
                       association)
 
     def link_association(self, table: TableInfo):
@@ -548,12 +548,12 @@ class _Mapper:
         self.traced(on_b, fk_a.source, Rule.LINK_COLUMN)
         if association.name.lower() != table.name:
             self.deviate(DeviationKind.GENERATED_NAME, table.source,
-                      f"A generated schema names a link table after the association in lower case "
+                      f"The SQL generator names a link table after the association in lower case "
                       f"({association.name.lower()!r}), not {table.name!r}.", association)
         for fk, end in ((fk_a, on_b), (fk_b, on_a)):  # the end typed by the table the key references
             if len(fk.columns) != 1 or fk.columns[0] != end.name:
                 self.deviate(DeviationKind.GENERATED_NAME, fk.source,
-                          f"A generated link table names its columns after the association ends ({end.name!r}), "
+                          f"The SQL generator names a link table's columns after the association ends ({end.name!r}), "
                           f"so it has no column ({', '.join(fk.columns)}): a migration from this database "
                           f"would rename the column.", association)
         for column in table.columns:

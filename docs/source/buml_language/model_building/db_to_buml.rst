@@ -92,7 +92,7 @@ link table after the association in lower case and its columns after the associa
 database migrated from the source to the generated schema would rename these columns.
 
 Each deviation also has a ``limit``: ``model`` when B-UML cannot hold the item (a composite key, a nullable unique column, an index, an
-``ON DELETE`` action, a view), ``generator`` when the model can hold it or could, but the generators do not write it
+``ON DELETE`` action, a view), ``generator`` when the model can hold it or could, but the SQL generator does not write it (the check is made with that generator; other generators were not compared)
 (a default, a comment, a generated name), and ``None`` when the cause is not decided (a unique constraint).
 
 Checking the round trip
@@ -123,5 +123,7 @@ The three steps can also be run separately: ``read_live`` reads a schema into a
 ``SchemaSnapshot``, ``snapshot_to_buml`` maps a snapshot, and ``recovery_trace`` builds the
 trace of a mapping.
 
-The web editor's import returns this trace (as the trace file JSON) with the diagram, and the new project records
-it as the start of its trace: the Traceability page shows it as a *Recovered from a source* operation.
+The web editor's import returns this trace (as the trace file JSON) with the diagram. Recording is off by default:
+the import dialog has a *Record a trace of this import* box, and only when it is ticked does the new project turn
+trace recording on and start its trace with this one. The Traceability page then shows it as a *Recovered from a
+source* operation, and its Lineage view marks each deviation on the source line it was found on.
