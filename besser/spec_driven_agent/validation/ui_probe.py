@@ -512,7 +512,8 @@ def _screen_findings(screen: dict, sample_records: bool) -> tuple[list[str], lis
     unreachable = [f"{r.get('method')} {_shown_url(r.get('url'))}" for r in requests
                    if r.get("own") and r.get("unreachable")]
     if unreachable:
-        parts.append(f"the backend was not reachable for {_listed(unreachable)}")
+        # The check's own backend did not answer: says nothing about the screen.
+        coverage.append(f"the backend was not reachable for {_listed(unreachable)}")
     unanswered = [f"{r.get('method')} {r.get('url')}" for r in requests
                   if "error" in r and _is_local(r.get("url", "")) and not r.get("own")]
     if unanswered:
@@ -603,7 +604,13 @@ def _probe_project(output_dir: str, rel: str, browser: str, backend: str | None,
     result = {"issues": [], "screens": [], "candidates": []}
     site = _build_output(project)
     if site is None:
-        result["issues"].append(not_run(f"{label} the build wrote no index.html to serve"))
+        if os.path.isdir(os.path.join(project, ".next")):
+            result["issues"].append(not_run(
+                f"{label} Next.js server build .next/ requires a Node runtime; "
+                "static index.html probe not applicable"
+            ))
+        else:
+            result["issues"].append(not_run(f"{label} the build wrote no index.html to serve"))
         return result
     routes = discover_routes(project)
     ports = _bundle_backend_ports(site)

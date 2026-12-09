@@ -11,81 +11,68 @@ from besser.utilities.web_modeling_editor.backend.services.spec_driven.model_ass
 )
 
 
+# v4 wire shape ({nodes, edges}) — see docs/source/migrations/uml-v4-shape.md.
 CLASS_DIAGRAM_MODEL = {
+    "version": "4.0.0",
     "type": "ClassDiagram",
-    "elements": {
-        "class-1": {
-            "type": "Class",
-            "name": "Author",
-            "attributes": ["attr-1"],
-            "methods": [],
-        },
-        "attr-1": {
-            "type": "Attribute",
-            "name": "+ name: str",
-        },
-        "class-2": {
-            "type": "Class",
-            "name": "Book",
-            "attributes": ["attr-2"],
-            "methods": [],
-        },
-        "attr-2": {
-            "type": "Attribute",
-            "name": "+ title: str",
-        },
-    },
-    "relationships": {
-        "rel-1": {
-            "type": "ClassBidirectional",
-            "source": {
-                "element": "class-1",
-                "multiplicity": "1..*",
-                "role": "authors",
-            },
-            "target": {
-                "element": "class-2",
-                "multiplicity": "0..*",
-                "role": "books",
+    "nodes": [
+        {
+            "id": "class-1", "type": "class",
+            "position": {"x": 0, "y": 0}, "width": 160, "height": 100,
+            "data": {
+                "name": "Author",
+                "attributes": [{"id": "attr-1", "name": "name", "attributeType": "str", "visibility": "public"}],
+                "methods": [],
             },
         },
-    },
+        {
+            "id": "class-2", "type": "class",
+            "position": {"x": 300, "y": 0}, "width": 160, "height": 100,
+            "data": {
+                "name": "Book",
+                "attributes": [{"id": "attr-2", "name": "title", "attributeType": "str", "visibility": "public"}],
+                "methods": [],
+            },
+        },
+    ],
+    "edges": [
+        {
+            "id": "rel-1", "type": "ClassBidirectional",
+            "source": "class-1", "target": "class-2",
+            "sourceHandle": "Right", "targetHandle": "Left",
+            "data": {
+                "sourceMultiplicity": "1..*", "sourceRole": "authors",
+                "targetMultiplicity": "0..*", "targetRole": "books",
+                "points": [],
+            },
+        },
+    ],
 }
 
 BPMN_DIAGRAM_MODEL = {
-    "version": "3.0.0",
+    "version": "4.0.0",
     "type": "BPMNDiagram",
     "size": {"width": 1400, "height": 700},
-    "elements": {
-        "start": {
-            "id": "start", "name": "Start", "type": "BPMNStartEvent",
-            "owner": None, "eventType": "default",
-            "bounds": {"x": 100, "y": 100, "width": 50, "height": 50},
+    "nodes": [
+        {
+            "id": "start", "type": "bpmnStartEvent",
+            "position": {"x": 100, "y": 100}, "width": 50, "height": 50,
+            "data": {"name": "Start", "eventType": "default"},
         },
-        "review": {
-            "id": "review", "name": "Review", "type": "BPMNTask",
-            "owner": None, "taskType": "user", "marker": "none",
-            "bounds": {"x": 250, "y": 100, "width": 110, "height": 60},
+        {
+            "id": "review", "type": "bpmnTask",
+            "position": {"x": 250, "y": 100}, "width": 110, "height": 60,
+            "data": {"name": "Review", "taskType": "user", "marker": "none"},
         },
-    },
-    "relationships": {
-        "flow": {
-            "id": "flow", "name": "", "type": "BPMNFlow", "owner": None,
-            "bounds": {"x": 0, "y": 0, "width": 100, "height": 1},
-            "path": [{"x": 0, "y": 0}, {"x": 100, "y": 0}],
-            "source": {
-                "element": "start", "direction": "Right",
-                "bounds": {"x": 0, "y": 0, "width": 0, "height": 0},
-            },
-            "target": {
-                "element": "review", "direction": "Left",
-                "bounds": {"x": 100, "y": 0, "width": 0, "height": 0},
-            },
-            "isManuallyLayouted": False,
-            "flowType": "sequence",
-            "isDefault": False,
+    ],
+    "edges": [
+        {
+            "id": "flow", "type": "BPMNSequenceFlow",
+            "source": "start", "target": "review",
+            "sourceHandle": "Right", "targetHandle": "Left",
+            "data": {"name": "", "points": [], "isManuallyLayouted": False},
         },
-    },
+    ],
     "interactive": {"elements": {}, "relationships": {}},
     "assessments": {},
 }
@@ -162,8 +149,8 @@ class TestAssembleModels:
                 "title": "Primary",
                 "model": {
                     "type": diagram_type,
-                    "elements": {},
-                    "relationships": {},
+                    "nodes": [],
+                    "edges": [],
                 },
             }],
         })
@@ -185,7 +172,7 @@ class TestAssembleModels:
                 {
                     "id": "ad1",
                     "title": "Agent",
-                    "model": {"type": "AgentDiagram", "elements": {}, "relationships": {}},
+                    "model": {"type": "AgentDiagram", "nodes": [], "edges": []},
                 }
             ]
         })
@@ -365,7 +352,7 @@ class TestAgentNextToAGui:
             "GUINoCodeDiagram": [{"id": "gui1", "title": "Screens",
                                   "model": {"type": "GUINoCodeDiagram", "pages": []}}],
             "AgentDiagram": [{"id": "ad1", "title": "Helper",
-                              "model": {"type": "AgentDiagram", "elements": {}, "relationships": {}}}],
+                              "model": {"version": "4.0.0", "type": "AgentDiagram", "nodes": [], "edges": []}}],
         })
         return assemble_models_from_project(project, **kwargs), agent
 
@@ -384,6 +371,44 @@ class TestAgentNextToAGui:
         assert result.agent_model is agent
         assert "generate_baf" in get_available_generator_names(
             has_domain_model=True, has_gui_model=True, has_agent_model=True)
+
+
+class TestGuiOfAnotherClassDiagram:
+    """quizapplication@57f1cea: the project held three class diagrams; its GUI bound its screens to the
+    first by class id and named no class diagram, the run built Class Diagram 3 (the active one), and
+    the app shipped seven screens bound to classes it does not have."""
+
+    @staticmethod
+    def _assemble(monkeypatch, gui_binds):
+        monkeypatch.setattr(model_assembly_module, "process_gui_diagram", lambda *args: object())
+        monkeypatch.setattr(model_assembly_module, "has_agent_components", lambda gui: False)
+        newer = {"version": "4.0.0", "type": "ClassDiagram", "edges": [], "nodes": [
+            {"id": "class-9", "type": "class", "position": {"x": 0, "y": 0}, "width": 160, "height": 100,
+             "data": {"name": "Quiz", "attributes": [], "methods": []}}]}
+        gui = {"type": "GUINoCodeDiagram", "pages": [{"frames": [{"component": {
+            "type": "table", "attributes": {"data-source": gui_binds}}}]}]}
+        project = ProjectInput(
+            id="quiz", type="BesserProject", name="New_Project", createdAt="2026-11-19T00:00:00Z",
+            diagrams={"ClassDiagram": [{"id": "cd1", "title": "Class Diagram", "model": CLASS_DIAGRAM_MODEL},
+                                       {"id": "cd3", "title": "Class Diagram 3", "model": newer}],
+                      "GUINoCodeDiagram": [{"id": "gui1", "title": "GUI Diagram", "model": gui}]},
+            currentDiagramIndices={"ClassDiagram": 1, "GUINoCodeDiagram": 0},
+        )
+        return assemble_models_from_project(project)
+
+    def test_a_gui_bound_to_another_class_diagram_stays_out_of_the_run(self, monkeypatch):
+        result = self._assemble(monkeypatch, "class-1")
+
+        assert [c.name for c in result.domain_model.get_classes()] == ["Quiz"]
+        assert result.gui_model is None
+        assert [d.diagram_id for d in result.diagrams] == ["cd3"]
+        assert result.assembly_issues == []
+        assert result.gui_left_out == "gui1"
+
+    @pytest.mark.parametrize("binds", ["class-9", "Quiz"])
+    def test_a_gui_bound_to_the_class_diagram_the_run_reads_stays(self, monkeypatch, binds):
+        result = self._assemble(monkeypatch, binds)
+        assert result.gui_model is not None and result.gui_left_out is None
 
 
 def _gui_with(*elements):

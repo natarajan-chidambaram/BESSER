@@ -25,6 +25,7 @@ from besser.spec_driven_agent.model_serializer import (
     serialize_state_machines,
     to_prompt_json,
 )
+from besser.spec_driven_agent.agent.model_inspection import model_recap
 from besser.spec_driven_agent.agent.runbook import runbook_section
 from besser.spec_driven_agent.planning.model_rules import converted_rule_fingerprints, is_dropped_by_model_change
 from besser.spec_driven_agent.planning.stack_metadata import idiom_guidance_section, routed_frontend_framework
@@ -63,6 +64,18 @@ DROPPED_RULES_NOTE = (
     "just removed from the model: do not re-implement them and do not add back "
     "what they used."
 )
+# Heads the recapped Domain Model section (``recap_model``).
+MODEL_RECAP_NOTE = (
+    "The model is too large for this model's context window beside the rest of these instructions, "
+    "so it is recapped below: every class, enumeration, association with its multiplicities and "
+    "generalization. read_model with a class name returns its attributes and types, methods, "
+    "association ends and constraints: call it before you write code for that class."
+)
+# In place of the runtime runbook in a modify run whose tasks are all frontend work.
+RUNBOOK_POINTER = (
+    "\n\nvalidate_app checks the app: call it after your edits. Boot the app yourself "
+    "only if you change the backend.\n"
+)
 
 def build_system_prompt(
     domain_model,
@@ -90,6 +103,8 @@ def build_system_prompt(
     previous_target: Target | None = None,
     routed_stack: str | None = None,
     scaffold_family: str | None = None,
+    runbook_in_scope: bool = True,
+    recap_model: bool = False,
 ) -> str:
     """
     Build the system prompt with all available models, inventory, the user's
@@ -146,17 +161,27 @@ def build_system_prompt(
             than React.
         scaffold_family: The generated scaffold's family (``"fastapi"``,
             ``"django"``), ``None`` without one.
+        runbook_in_scope: False when a modify run's work does not reach the
+            backend: the runbook is replaced by ``RUNBOOK_POINTER``. Ignored
+            outside a modify run.
+        recap_model: Embed ``model_recap`` of the domain model, with a note
+            pointing at ``read_model``, instead of the whole serialized model.
+            The orchestrator sets it only when, on a known served window, the
+            prompt with the whole model leaves too little room for history and
+            the model is past the repair prompt's share of the window.
 
     Returns:
         The full system prompt string.
     """
     model_sections: list[str] = []
     if domain_model is not None:
+        serialized = serialize_domain_model(domain_model)
         model_sections.extend([
             "## Domain Model",
             "",
+            *([MODEL_RECAP_NOTE, ""] if recap_model else []),
             "```json",
-            to_prompt_json(serialize_domain_model(domain_model)),
+            to_prompt_json(model_recap(serialized, set()) if recap_model else serialized),
             "```",
         ])
         issues = getattr(domain_model, "conversion_issues", None) or []
@@ -390,7 +415,9 @@ def build_system_prompt(
     # the end of the variable tail, where the last substantive instruction
     # before "summarize what you changed" is the one about verifying first.
     runbook_block = ""
-    if allow_shell and output_dir:
+    if allow_shell and output_dir and modify_mode and not runbook_in_scope:
+        runbook_block = RUNBOOK_POINTER
+    elif allow_shell and output_dir:
         try:
             runbook_block = runbook_section(output_dir)
         except Exception:
@@ -738,30 +765,10 @@ Keep the plan short (a few lines), then proceed with surgical edits.
 {crud_rule}
 """
 
-    # What the scaffold holds is listed above; naming parts here claimed some a generator never makes.
-    request_intro = (
-        "The generator output above is your starting point. Your job is to\n"
-        "implement what the user asked for, on top of it:"
-        if has_scaffold else
-        "No generator ran. Build what the user asked for, from the specification and the models:"
-    )
-    idiom_block = f"\n{idiom_section}" if idiom_section else ""
-    models_part = f"\n{models_block}\n" if models_block else ""
-    variable_tail = f"""{SYSTEM_CACHE_SPLIT} (per run)
-{design_system}{idiom_block}{models_part}{contract_section}{inventory_section}{endpoint_section}{snapshot_section}{requirements_section}
-## User request
-
-{request_intro}
-
-> {instructions.strip()}
-{_render_gap_section(gap_tasks)}{issues_section}{runbook_block}
-When done, briefly summarize what you changed.
-"""
-
-    # Incremental-modify directive. Prepended (not woven into the
-    # cached header) so the from-scratch prompt is byte-identical when
-    # ``modify_mode`` is False — the whole point of the hard separation
-    # between the from-scratch path and the modify path.
+    # Incremental-modify directive. Placed after ``SYSTEM_CACHE_SPLIT`` so
+    # ``generate`` and ``modify`` runs share the identical cached
+    # ``stable_header`` prefix, while keeping the from-scratch prompt
+    # byte-identical when ``modify_mode`` is False.
     modify_directive = ""
     if modify_mode:
         modify_directive = (
@@ -772,7 +779,27 @@ When done, briefly summarize what you changed.
             "is refused when the rewrite drops code the file has.\n\n"
         )
 
-    return f"{modify_directive}{stable_header}{variable_tail}"
+    # What the scaffold holds is listed above; naming parts here claimed some a generator never makes.
+    request_intro = (
+        "The generator output above is your starting point. Your job is to\n"
+        "implement what the user asked for, on top of it:"
+        if has_scaffold else
+        "No generator ran. Build what the user asked for, from the specification and the models:"
+    )
+    idiom_block = f"\n{idiom_section}" if idiom_section else ""
+    models_part = f"\n{models_block}\n" if models_block else ""
+    variable_tail = f"""{SYSTEM_CACHE_SPLIT} (per run)
+{modify_directive}{design_system}{idiom_block}{models_part}{contract_section}{inventory_section}{endpoint_section}{snapshot_section}{requirements_section}
+## User request
+
+{request_intro}
+
+> {instructions.strip()}
+{_render_gap_section(gap_tasks)}{issues_section}{runbook_block}
+When done, briefly summarize what you changed.
+"""
+
+    return f"{stable_header}{variable_tail}"
 
 
 # Wire-type mapping for the contract table: model type -> TypeScript type.
@@ -1213,8 +1240,8 @@ def api_client_section(output_dir: str, max_chars: int = API_CLIENT_SECTION_CHAR
         "Each function returns the plain record, list or count (the response wrappers below never reach "
         "the caller) and throws an ApiError with `status`, `message` and `fields`. Call a route you add "
         "yourself with `apiRequest(method, path, { query, body })` from the same file; a fetch or axios "
-        "call to a route the client covers is reported. Never edit these generated files: regenerating "
-        "rewrites them.\n\n" + "\n".join(lines)
+        "call to a route the client covers is reported. The write tools refuse these generated files: "
+        "regenerating rewrites them.\n\n" + "\n".join(lines)
     )
     return (text + ("\n" + _CRUD_LEGEND if uses_crud else "")), covered
 
