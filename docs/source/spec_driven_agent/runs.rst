@@ -47,8 +47,17 @@ not repaired, so the run is reported as handed off, never as plainly
 completed. A run cut at a share with no checklist at all (the planning pass
 failed or was skipped) is reported as handed off too, as nothing shows the work
 it was doing was finished. Only a Phase 2 that reaches the cap itself (a
-Phase 1 that ran past it, or one reply that spent past it) stops as ``timeout``
-or ``cost_cap``.
+Phase 1 that ran past it, or a cost cap whose dollars left cannot pay for the
+next request) stops as ``timeout`` or ``cost_cap``.
+Spend is also checked before each customize and repair request, not only
+between them: the request's ``max_tokens`` is capped to what the dollars left
+under the limit of its phase (Phase 2's share, or the whole cap for repair) buy
+at the route's output price, after its estimated input (priced at the higher of
+the input and cache-write rates, so cache reads never make it optimistic). When
+they buy less than 4,096 output tokens (``MIN_OUTPUT_TOKENS``) the request is
+not sent: Phase 2 stops as above, and a repair attempt ends as on its own cost
+check. One request can then pass the cap only by the error of its input
+estimate. A route priced at $0 sends its requests unchanged.
 Phase 3's time share is held back while Phase 2 runs and released when Phase 2
 returns, so the formatting between the phases has it too. The quarter is ``_PHASE3_BUDGET_SHARE``,
 sized from recorded runs: where Phase 3 repaired, it made a median quarter of
@@ -65,6 +74,22 @@ reminder, with its open checklist items, and the handoff comes no earlier than
 the next turn; a source change starts a new stretch, with its own reminder.
 After 40 calls without a source change it is reminded to implement.
 
+A modify run that has changed the app is also held to its edits. A change to
+the app is a landed write, or a shell edit as ``shell_edited_files`` sees one,
+to a file there at the start, a file a checklist item names, or a new file the
+app names by path (an import, a quoted path, or its file name with suffix, in one
+of those files or in a new file named so); a new file nothing names that way (a
+check script the run wrote for itself, even one called ``run.mjs`` while a
+README says "run") is not one, and neither is new command output. After 12 tool
+calls with no change to the app the model is reminded, once per stretch, with
+its open checklist items, to close the finished ones, that ``validate_app`` is
+the check, and that the run moves on to its final checks if it changes nothing
+more. After 24 such calls Phase 2 hands off (``stop_detail`` starts ``edit
+handoff``); Phase 3 still builds, boots and checks the app. A file's first read
+since the last change to the app prepares the next edit and is not counted; a
+repeat read is. A run still reading before its first change, and a create run,
+are not counted.
+
 The model is told what is left. When half, three quarters and nine tenths of
 Phase 2's share (of the tool calls, the time or the spend, whichever is
 furthest along) are used, a short reminder after that turn's tool results gives
@@ -77,7 +102,12 @@ When a run hits a cap it still returns whatever it has produced so far — the
 cap is surfaced as a non-terminal warning before the final result, not as a
 hard failure.
 
-The budgets are checked at turn boundaries: tool calls first, then
+The worker admits tool calls in model order up to the remaining allowance before
+scheduling a batch. Excess calls receive a skipped result, preserving call IDs
+in the conversation and the share reserved for repair. Queued tools check for
+cancellation again before dispatch.
+
+The budgets are also checked at turn boundaries: tool calls first, then
 cancellation, then elapsed time, then spend — and the cost check runs *before*
 the next request is sent, so Phase 2 cannot overshoot its share by one more
 billable call. A single warning is logged at 80% of Phase 2's cost share. While
@@ -105,6 +135,31 @@ checked, not thrown away. Writing the recipe, report and checkpoint and packing
 the download start no command and take seconds; they may end a few seconds past
 the cap, which the watchdog's grace (``BESSER_LLM_WATCHDOG_GRACE_SECONDS``)
 covers.
+
+The run card says what the run is doing in every phase (the ``step`` event,
+see :doc:`api`): planning, each Phase 2 turn named from its tool calls (reading
+the code, editing a named file and the checklist item that names it, running
+the app's checks, testing it through its API, running a command the agent
+wrote), and each Phase 3 check, judge call and fix attempt. No sentence quotes
+the model's own text. The agent's checklist reaches the card as the
+``checklist`` event, with each item's state.
+
+.. _spec-driven-finish-now:
+
+**Finish now.** ``POST /besser_api/spec-driven/finish/{run_id}`` tells a run to
+stop working and go to its final checks with what it has. Phase 2 reads the
+request at its next turn boundary (the tool calls of the turn in progress still
+run) and hands off to Phase 3 the way the edit handoff does, with the stop
+detail ``finished early at the user's request``; Phase 3 then validates and
+packages the result as usual, but makes no repair turn even when auto-fix is
+on: its findings, unfinished checklist items among them, are reported as they
+are. It
+works for create and edit runs and changes nothing once Phase 3 has started.
+The run record's ``stopped_by`` is ``finished early at the user's request`` and
+its ``not_done`` lists the checklist items neither done nor dropped;
+``BESSER_GENERATION.md`` says the same (``ended: finished early at the user's
+request`` and a ``Not done`` line), and the ``done`` event carries
+``finishedEarly: true``. Unlike a cancel, the result is checked.
 
 A cancellation — from ``POST /besser_api/spec-driven/cancel/{run_id}``, a closed
 connection, the abandonment timer or the runtime watchdog — takes effect at
@@ -170,27 +225,96 @@ no stream is open *and* no poll arrived within the grace period. When
 the event store itself fails mid-run (a full disk, a lock held past its
 timeout), or the backend stops, the run's worker is cancelled (as above, the
 command it is running is stopped at once), and its concurrency slot is freed only once the worker has stopped;
-the run is recorded ``failed`` (``interrupted`` on shutdown). A
-server restart marks still-running records ``interrupted`` and ends their event
-log with a terminal ``error`` frame (code ``INTERNAL``) whose ``resumeAvailable``,
-like the status record's, says whether a checkpoint is on disk;
+the run is recorded ``failed`` (``interrupted`` on shutdown).
+
+When the process receives SIGTERM (a deploy, a container stop), it starts no
+new run: ``POST /besser_api/spec-driven/generate`` and ``.../resume/{run_id}``
+answer ``503`` with a ``Retry-After`` header (30 seconds); a retry carrying the
+``Idempotency-Key`` of a run already started still rejoins it. Each live run
+ends at once with its terminal ``error`` frame (code ``INTERNAL``) carrying
+``cause: "shutdown"`` and ``resumeAvailable``, is recorded ``interrupted``
+(``terminalEvent`` ``shutdown``), and its worker is cancelled; the frames the
+worker still sends are dropped. Its event streams then end, so the server no
+longer waits on them; the process itself exits once each cancelled worker
+thread has stopped. A run the process lost
+without that frame (killed by SIGKILL or the kernel's OOM killer) is found
+still running by the next start, which marks it ``interrupted`` and ends its
+event log with the same frame carrying ``cause: "worker_lost"``. ``cause`` is
+additive: a client that ignores it reads ``INTERNAL`` as before. In both
+cases ``resumeAvailable``, like the status record's, says whether a checkpoint is on disk;
 ``POST /besser_api/spec-driven/resume/{run_id}`` can then continue them from
 their checkpoint when the client re-supplies the request body. Resume relies on
 the checkpoint written after every tool-use turn (see :doc:`how_it_works`): it
 refuses to resume against a project whose fingerprint has changed, and seeds
 the already-spent cost so a crash-and-resume cycle cannot double the bill.
+A run stays in flight until the clean-up after its stream (removing what it
+installed, which rewrites its checkpoint) has finished, so a resume sent in
+that moment answers ``409`` with a ``Retry-After`` header (a cancel sent then
+answers ``not_found``, as for any finished run); retry it after that delay.
 The resumed run continues the interrupted one: the same checklist (shown again
 in its prompt), requirements, generator-file tags, routed stack and record of
 successful writes, a modify run's model change and seed-run findings, and a
-fresh model-contract check. In the recipe's history it replaces the interrupted
-attempt's entry instead of adding one.
+fresh model-contract check. It also keeps the interrupted run's allowances: the
+tool calls already made without new information or without a source change
+(a change to the source since the checkpoint resets them, as any source change
+does), the end-of-turn nudges and output-truncation retries already used, and
+the blocker sets a repair already reached, so a run cut while stalling hands off
+at the same call count as one that was not cut. In the recipe's history it
+replaces the interrupted attempt's entry instead of adding one.
 
 A resume that fails (a changed project, a rejected key, a provider error)
 leaves the interrupted run's workspace, checkpoint and download in place, so
 it can be resumed again with the right input until the 24-hour temp cleanup
-removes it. Likewise a run that fails or is cancelled after writing a
+removes it. A resume refused before its checkpoint is accepted (a changed
+project or instructions, an unreadable checkpoint, a malformed key or project)
+also leaves the stored run as it was: its status, its events and its ``done``
+frame, and its workspace and checkpoint byte for byte (installed dependencies
+included). The refusal is streamed only to the caller that asked, without
+sequence numbers, and names no server path. The resume response opens only
+after the checkpoint is accepted, so a resume waits that long before its
+stream starts. The previous attempt's frames are replaced only once the checkpoint is
+accepted, which the new attempt's stream shows as a ``step`` "Resuming from the
+saved checkpoint". Likewise a run that fails or is cancelled after writing a
 checkpoint keeps its workspace, so an abandoned run that reports
 ``resumeAvailable: true`` can be resumed.
+
+Every run, phase, tool, findings and model event of a run reaches its event
+log: when the store falls behind, the worker waits for it (up to 30 seconds per
+event) instead of dropping one. Only text deltas and cost ticks are dropped when
+it is full; the ``cost`` frames then carry ``droppedEvents``, the number left
+out so far, and the server logs a warning. An event of the other kinds that
+still finds no room after its 30 seconds is lost: it is logged at error with
+its kind, and the ``cost`` frames carry ``lostEvents``, the number lost so far
+(absent when none were), since the stream then misses real progress.
+
+.. _spec-driven-run-access:
+
+Who can act on a run
+~~~~~~~~~~~~~~~~~~~~
+
+No spec-driven route checks who is calling. The run id is the only authority:
+whoever holds it can read the run's status, replay its events, download its
+output, cancel it, resume it, seed a modify run from it, preview a change
+against it and push its files to GitHub (to a repository of the pusher's own
+GitHub session). A run id is a ``uuid4`` (122 random bits), so it cannot be
+guessed, but it travels in URL paths (status, events, download, cancel,
+resume), and so in proxy and server access logs, and in request bodies
+(``base_run_id`` of a modify run or preview, ``run_id`` of a push). Treat it
+like a bearer token: share a run id only with someone who may do all of the
+above. Whether runs should also be bound to an account is a maintainer
+decision.
+
+What a run publishes never names its run id. The download, the GitHub push and
+the run trace name the run by its *public id*: the first 32 hex digits of
+``HMAC-SHA256(BESSER_PUBLIC_RUN_ID_SECRET, run id)``, which cannot be turned
+back into the run id. It is what the recipe (``run.run_id``,
+``run.base_run_id``, ``run.seed_source.run_id``, ``history``,
+``record_run_id``, ``open_items``), the run log, the Agent Trace record and its
+file name, the attribution state, ``.besser/delivery.json``, the commit
+trailers, the ZIP's file name and the run trace carry. The ``spec-driven run
+start`` log line gives both ids, so an operator can map one to the other.
+Files written before this change name their run by its run id; they are read
+as before.
 
 .. _spec-driven-run-evidence:
 
@@ -203,12 +327,19 @@ was cut and says so in ``note``, for example *kept 5 of 109 tool calls*. The run
 log (``.besser_trace.jsonl``) stays in the workspace and is deleted with it,
 after ``BESSER_LLM_DOWNLOAD_TTL_SECONDS``.
 
+Who owns a run (:ref:`spec-driven-run-ownership`) is kept as the SHA-256 of its
+principal, never the principal itself, in ``besser_llm_<run id>.owner`` beside
+the run's workspace. It is deleted once the run's download is gone, and a run
+with no download keeps it ``BESSER_LLM_ARCHIVE_TTL_SECONDS`` from its start;
+nothing else about the principal is stored or logged.
+
 The server keeps a run's full record only when the operator asks for it, by
 setting ``BESSER_INCIDENT_LOG_DIR`` (a blank value counts as unset). Each run
 started through the backend then appends to
 ``<BESSER_INCIDENT_LOG_DIR>/runs/<run id>.jsonl`` as it goes, so a run that is
 cancelled or crashes keeps what it did up to then, and a shortened recipe adds
-*full record kept server-side under run <run id>* to its note. Files are kept
+*full record kept server-side under run <public id>* to its note (the file
+itself is named by the run id; the start log line maps the two). Files are kept
 ``BESSER_LLM_RUN_EVIDENCE_RETENTION_DAYS`` days (30); ``0`` turns the record
 off (a negative value counts as ``0``) and then the cleanup removes nothing, so
 older files stay until the operator deletes them. A run driven from Python with
@@ -327,10 +458,12 @@ startup:``, ``mapper config:``, ``missing module:``, ``tsc [``, a syntax error),
 and labels nothing when the reported failure names no entity. A blocker of the kinds that say the app no longer starts,
 creates a record or builds (``application startup:``, ``mapper config:``,
 ``missing module:``, ``create contract:``, ``read contract:``, ``action call:``,
-``tsc [``, ``frontend build [``) that the previous version did not have, where
-that check could run on it, is a regression to confirm: it stays a blocker, the
-recipe lists it under ``seed_regressions``, and the incomplete reason names it
-first ("New since the previous version, a regression to confirm: ...").
+``tsc [``, ``frontend build [``), or a workflow of the previous version that fails
+now (``regression:``, below), that the previous version did not have, where
+that check could run on it, is a regression: it stays a blocker, the run ends
+``completed_with_blockers``, the recipe lists it under ``seed_regressions``, and
+the incomplete reason names it first ("New since the previous version, a
+regression: ...").
 
 Every run records the class diagram it was given in the run's
 ``.besser_recipe.json`` as ``model.user_model``: classes (abstract, parents,
@@ -350,6 +483,19 @@ OCL constraints are not compared. Elements are matched as described in
 ``class Book renamed to Publication``. A base run recorded before this existed
 only names its classes, and those include classes the agent added itself, so
 it gets no change list (logged as a warning).
+
+What the change removed or renamed (a class, an attribute, an association end, an
+enumeration literal) is also taken off the checks of earlier runs, so no check asks
+the agent to bring it back. A previous requirement whose text names such an element,
+with a class that holds it (the attribute's class or a subclass, the literal's
+enumeration or a class with an attribute of that type), is retired by the request,
+as one a new message replaces (see
+:ref:`requirements of a modify run <spec-driven-modify-requirements>`): for example
+``Party.fax removed`` retires "customers are listed with their name and fax number"
+when ``Customer`` inherits from ``Party``. A previous API workflow about it is
+retired too (see :ref:`spec-driven-recipe-size`). The run's entry in the recipe's
+history keeps the removed and renamed elements as ``model_removed``, and the next
+runs' inventories list them with the instruction not to bring them back.
 
 Bringing generated files up to a changed model
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -407,7 +553,7 @@ resumed run.
 
    * - Element
      - What it records
-   * - ``CodeGeneration`` ``spec-driven:<run id>``
+   * - ``CodeGeneration`` ``spec-driven:<public id>``
      - The run, performed by the ``Agent`` "BESSER Spec-Driven Agent" (with the
        BESSER version) and the ``Person`` named by ``actorName``. Its status is
        ``SUCCEEDED`` when the customization loop finished (unresolved findings
@@ -440,10 +586,10 @@ resumed run.
        with ``AIEvidence``, at the line ranges the attribution gives to this run's
        LLM; a generated file the LLM then edited is a new version whose
        ``revisionOfId`` is the generator's version, which keeps the generator's links.
-   * - ``RequirementExtraction`` ``spec-driven:<run id>:requirements``
+   * - ``RequirementExtraction`` ``spec-driven:<public id>:requirements``
      - Only when the run extracted the requirements itself: one LLM call with the
        extraction's tokens, writing one ``RequirementArtifact`` per requirement
-       (id ``<run id>:R<n>``), each linked from the prompt.
+       (id ``<public id>:R<n>``), each linked from the prompt.
    * - Judge's verdicts
      - One LLM call whose log records are the verdicts. A requirement found
        implemented is linked to the cited line (or file) with ``AIEvidence`` resting
@@ -465,7 +611,8 @@ Who wrote which lines (Agent Trace)
 
 Every run ships an `Agent Trace <https://agent-trace.dev/>`_ record (spec
 version ``0.1``, MIME type ``application/vnd.agent-trace.record+json``) at
-``.agent-trace/<run id>.json``, in the download ZIP and in the GitHub push. It
+``.agent-trace/<public id>.json`` (see :ref:`spec-driven-run-access`), in the
+download ZIP and in the GitHub push. It
 lists each text file of the delivered tree with line ranges and who wrote them:
 
 .. list-table::
@@ -477,7 +624,7 @@ lists each text file of the delivered tree with line ranges and who wrote them:
    * - ``ai`` with ``model_id``
      - Written or modified by the LLM. ``model_id`` is ``provider/model``, the
        model that served the run (after any fallback switch). The
-       conversation's ``related`` entry ``urn:besser:run:<run id>`` names the
+       conversation's ``related`` entry ``urn:besser:run:<public id>`` names the
        run, so a range can be traced back to the run's events.
    * - ``unknown`` (generator)
      - Unchanged from a deterministic BESSER generator's output. ``related``
@@ -488,16 +635,52 @@ lists each text file of the delivered tree with line ranges and who wrote them:
        scaffold repair, secret redaction) are attributed the same way, under
        the name of the step that wrote them, and so is a package manager's lock
        file (``package-lock.json``, ``yarn.lock``, ``poetry.lock``, ...)
-       whoever ran the install (``package_manager``).
+       whoever ran the install (``package_manager``), and the lines a GitHub
+       push writes (the README title of a new repository, ``.gitattributes``
+       entries; ``besser_push``). The contributor also carries
+       ``"org.besser-pearl": {"kind": "generator", "generator", "besser_version"}``:
+       Agent Trace 0.1 has no generator type, so ``unknown`` with a generator
+       is deterministic generator output, not unknown code.
    * - ``human``
      - On a run that continues from a previous run or a GitHub import: lines a
-       person changed in between.
+       person changed in between. When the run continues from a GitHub import,
+       a file changed by the commits of one person since the last run names
+       them under ``org.besser-pearl`` (``login``, ``commit_sha`` of the latest
+       such commit, ``committed_at``); a file two people changed stays anonymous.
+   * - ``ai`` with ``org.besser-pearl`` kind ``ai_external``
+     - Lines a commit made with another AI coding tool changed, named by its
+       ``AI-Tool`` trailer or the ``Co-authored-by`` address of a known tool
+       (``tool``: ``claude``, ``cursor``, ``copilot``, ...).
    * - ``unknown`` (no generator)
      - Code carried over from a repository pushed before attribution existed.
 
+A contributor restored from an earlier record (below) also carries
+``matched_from_trace``, the run whose record it came from.
+
 Ranges refer to the files as delivered and carry a ``content_hash``
 (``sha256:``) so moved code can be found again. ``metadata["org.besser-pearl"]``
-holds the run id, the base generator, the model id and line counts per kind.
+holds the public id, the base generator, the model id, and per author
+(``generator``, ``ai``, ``human``, ``unknown``, ``package_manager`` for lock
+files, which no other count includes, and ``ai_external``): ``lines``,
+``bytes`` (each line with its line ending) and ``files`` (plus ``mixed`` for a
+file with several authors). ``not_attributed`` lists the files that have no
+line ranges, ``{"path", "bytes", "reason": "binary"|"too_large", "creator"}``,
+the creator taken from the recipe's ``output_files`` (their bytes and files
+count under it): ``package_manager`` for a lock file, ``unknown`` for a file
+the run found in its workspace and did not write (``seeded`` in
+``output_files``). ``churn`` is what this run changed since it started (after its
+seed): lines ``added`` per new author, lines ``removed_from`` per old author,
+and ``files_added``, ``files_deleted`` and ``files_modified``. A file entry
+carries ``moved_from`` when its lines were carried over from another path. Then
+the run's ledger: ``run`` (a copy of the recipe's run section, see
+:ref:`spec-driven-run-record`) and ``usage`` (the recipe's ``usage``), both
+redacted as the recipe is. The
+recipe describes the latest run only, so these records are where each earlier
+run's tokens, cost, models, mode, base run and outcome stay, also when several
+runs go out in one push or one download; no record is ever removed.
+``.agent-trace/index.json`` lists the folder's records as ``{"run_id",
+"timestamp", "file"}``, oldest first, so a reader finds every run without
+opening each record.
 The ``done`` event carries the AI-written share (``aiShare``): AI lines overall
 and for this run, and per file.
 
@@ -510,16 +693,35 @@ file was edited, as long as the line itself is unchanged. The record holds
 hashes only, never content, and goes into the GitHub push and the download ZIP
 beside the recipe, so a continue-from-GitHub run can tell a person's edits from
 the AI's. Binary files
-and files over 2 MB are not attributed. In files longer than 5,000 lines only
+and files over 2 MB are not attributed by line (see ``not_attributed``).
+A file that reappears at another path with the same content (a move or rename,
+by the agent or by hand between runs) keeps its lines' contributors. On a seed,
+a changed line whose range in an earlier record of ``.agent-trace/`` still has
+the same ``content_hash`` at the same lines keeps that record's author, the
+newest record first: agent output that came back through a hand push stays the
+agent's even when the state lost the file.
+
+The state file, as delivered, is anchored to the tree it describes:
+``run_id`` (the run that wrote it), ``base_commit_sha`` (the commit a GitHub
+push parented it on; ``null`` in a download), ``files_sha256`` (``path ->``
+sha256 of the whole file) and ``line_hash`` (the scheme of the per-line hashes:
+sha256 of the UTF-8 line without its line ending, first 12 hex digits). A
+reader can tell which files changed after it without BESSER. In files longer than 5,000 lines only
 the unchanged lines at the start and the end keep their contributor: a change
 in the middle gives every line from the first change to the last one to the
 new contributor (a full line diff of such files is too slow).
 
-When attribution cannot be trusted (the state file is unreadable, or a
-generator's update failed), the run ships without a record and without
+When attribution cannot be trusted (the state file is unreadable, a
+generator's update failed, or a command changed the state or its start state,
+which the harness seals: ``reason`` is then ``a run record was changed outside
+BESSER: <file>``), the run ships without a record and without
 ``.besser_attribution.json``, rather than with a record that credits someone
 else's lines to the AI; the next run on that code then starts from
-``unknown``. The record carries no ``vcs`` revision:
+``unknown``. The run section's ``attribution`` says how it went:
+``{"status": "ok"|"reset_unknown"|"untrusted_state"|"failed", "reason",
+"previous_state_run_id"}``: ``reset_unknown`` for a seed with no state
+(``reason`` says when the base run's own attribution failed), ``untrusted_state``
+for one it could not trust. The record carries no ``vcs`` revision:
 it is part of the commit it would have to name. Older traces in the repository
 are kept, and their ranges refer to the revision they were written for.
 
@@ -542,7 +744,11 @@ both while it runs and afterwards (see :doc:`../web_editor`):
   the tool calls of the fix attempt that followed, and on each re-check which
   blockers were fixed, which still fail and which are new. When a run goes
   back to a better earlier tree, the last round says so and lists what the
-  delivered app still has.
+  delivered app still has. A repair request is not streamed and can wait
+  minutes for the model's reply, so each later turn of a fix attempt is
+  announced first with a ``step`` (``"Fix attempt 1: waiting for the model's
+  repair reply (fix turn 2)"``); the first turn keeps the attempt's own
+  ``"fixing N blockers"`` step, and a retry inside the same turn adds none.
 - **Who wrote which lines.** *View files* reads the run's Agent Trace record
   (see :ref:`spec-driven-agent-trace`) from the ZIP and marks each line as
   written by the AI, from a BESSER generator, edited by a person between runs,
@@ -572,22 +778,68 @@ keys, always in this order:
 - ``target`` (the selector's kind: ``web_app``, ``backend`` or ``other``, or
   ``null``), ``target_decided_by`` (``selector``, ``approved plan`` or ``not
   decided``), ``frontend_requested`` (whether the run had to ship a web
-  frontend, from the target or, without one, from the request's wording) and
-  ``generator``.
-- ``key_tier`` (``own key``, ``free`` or ``sponsored``, never the key) and
-  ``models``: the public model labels of the models that ran, by the rule the
-  recipe's ``llm_model`` follows (the route name for the keyless tiers and the
-  gateways).
+  frontend, from the target or, without one, from the request's wording),
+  ``generator`` (the Phase 1 scaffold's tool, ``generate_fastapi_backend``) and
+  ``generator_id`` (its id in ``besser/generators/registry.py``, ``backend``).
+  ``target`` is the kind of app requested, not the scaffold's: a ``web_app``
+  target can start from a backend scaffold whose frontend the LLM then writes.
+- ``generators``: each generator call that succeeded, as ``{"tool",
+  "generator_id", "options", "turn"}``; ``options`` are the arguments it was
+  called with, as the tool log records them (redacted, each value at most 500
+  characters), and turn 0 is the Phase 1 scaffold, run with its defaults.
+  ``BESSER_GENERATION.md`` lists the same calls under ``generator_calls``.
+- ``input_diagrams``: the diagrams the run read its models from, as
+  ``{"diagram_type", "diagram_id", "title", "sha256"}``; ``sha256`` is
+  ``sha256:<hex>`` of the diagram's ``model`` JSON with its credentials
+  redacted, sorted keys, no whitespace and UTF-8, so it can be matched against
+  ``buml/diagrams.json``, which stores the diagram redacted.
+  A GUI diagram that names no class diagram and binds its screens, by element
+  id, only to another class diagram than the one the run reads is left out of
+  the run (and so of this list). The run card shows it as a warning, which
+  is also in ``warnings`` and a *Left out* line of ``BESSER_GENERATION.md``;
+  it does not make the run unverified. The
+  project's agent diagram is then part of the app only when the run targets
+  the agent, as next to a GUI whose screens use no agent.
+- ``app_name``: ``{"name", "source"}``, the name the generators gave the app.
+  ``source`` is ``project`` (the project's name), ``model`` (the domain model's,
+  when the project keeps the editor's default ``New_Project``) or ``default``
+  (``Generated app``, when both are editor defaults such as ``Class_Diagram_3``).
+- ``key_tier`` (``own key``, ``free`` or ``sponsored``, never the key),
+  ``payer`` (who the estimated cost falls on: ``user`` for the user's own key,
+  ``org`` for the keyless tiers, ``none`` when the estimate is 0) and
+  ``models``: the public model labels of the models that served a call (the
+  name the provider reported for it, else the model billed), in the
+  order they first did, by the rule the recipe's ``llm_model`` follows:
+  ``vendor/model`` for anthropic, openai, mistral and nebius; ``<route>/<model>``
+  for any other route (``free``, ``sponsored``, ``pia``, a gateway, ``local``)
+  when the server already shows that model for it (the key dialog's model list
+  in the model catalog, or a free-tier choice of ``/spec-driven/config``; an
+  aggregator's spelling such as ``vendor/m:free`` maps to the listed one), else
+  the bare route name. The bare route name stays beside a named model: it stands
+  for a model the route does not show.
 - ``limits`` (``time_seconds``, ``cost_usd``, ``turns``), ``stopped_by``
   (``finished``, ``time limit``, ``cost limit``, ``turn limit``, ``provider
   error``, ``internal error``, ``cancelled``, ``repeated edits did not land``,
-  ``output limit`` or ``handed off to validation``), ``stop_message`` (the run
-  card's sentence for that ending, without its variable parts) and ``outcome``.
+  ``output limit``, ``context window``, ``harness unavailable``, ``handed off to validation`` or
+  ``finished early at the user's request``), ``stop_message`` (the run card's
+  sentence for that ending, without its variable parts), ``outcome`` and
+  ``outcome_before_no_change`` (see ``changed_files``). ``not_done`` lists, for a
+  run finished early at the user's request (see :ref:`Finish now <spec-driven-finish-now>`),
+  the checklist items neither done nor dropped as ``{id, text}`` (at most 20);
+  ``null`` on any other run. Such a run's ``outcome`` is never ``completed`` while
+  one of them is left.
   ``turn limit`` means the customization loop made every tool call of the
   budget (auto-fix off, so no share was kept) or reached the runaway guard on
   turns; ``time limit`` and ``cost limit`` mean the cap itself, never only
   Phase 2's share of it; ``output limit`` means the model's replies were cut off at its output limit
-  more often than the four recoveries a run allows. A handoff stays ``handed off
+  more often than the four recoveries a run allows; ``context window`` means the next
+  customization request did not fit the model's context window: not sent because the known
+  window cannot hold it, or refused by the provider as too long when the one recovery
+  that shortens its history was refused too or had nothing to shorten (a cut-short run,
+  never a provider error); ``harness unavailable`` means
+  three tool calls in a row were refused because the server could not run them (its
+  shell sandbox or a required toolchain is missing), and its ``outcome`` is ``failed``,
+  like ``provider error`` and ``internal error``. A handoff stays ``handed off
   to validation`` while a checklist item is still open or blocked after
   validation, and its ``outcome`` is then never ``completed``. A run whose
   customization was skipped because the scaffold already covered the request
@@ -597,6 +849,13 @@ keys, always in this order:
 - ``duration_seconds``, ``phase_seconds`` (``select``, ``generate``, ``plan``,
   ``customise``, ``validate``; ``validate`` starts with Phase 3 and includes its
   fix loop) and ``estimated_cost_usd``.
+- ``phase_usage``: what each of those phases spent, from the usage counters when
+  the run's event stream announced it to the next phase's: ``api_calls``,
+  ``input_tokens``, ``output_tokens``, ``cache_creation_tokens``,
+  ``cache_read_tokens`` (the ``usage`` names) and ``estimated_cost_usd``, all
+  models together (the requirement judge's calls on the planning model are in
+  ``validate``). A resumed run counts its own phases only: the seeded cost is in
+  none of them.
 - ``counts``: ``turns``, ``tool_calls``, ``files_written``, ``files_edited``,
   ``blockers`` (the unresolved blockers the run left, also when a limit or a
   cancel cut it short; the end log line carries the same count) and
@@ -605,34 +864,153 @@ keys, always in this order:
   agent left undone counts here, not in ``blockers``). A finished run whose only
   findings are not confirmed ends ``completed``, and its ``stop_message`` says how
   many could not be confirmed.
+- ``changed_files``: the files whose content differs from what the run started
+  from (added, deleted or modified), from the Agent Trace record's ``churn``, not
+  from the tool calls; ``null`` when the run has no record. A run that would end
+  ``completed`` or ``completed_unverified`` with 0 changed files ends
+  ``no_change`` instead: its ``stop_message`` starts ``The run changed no file``,
+  ``outcome_before_no_change`` keeps the outcome it would otherwise have (``null``
+  for any other outcome), and ``BESSER_GENERATION.md`` says the verification is of
+  the app as it was when the run started, and still says what was not verified.
+  A file attribution leaves out (binary or too large) has no lines to compare: it
+  counts when its bytes differ from the run's start (added, changed or deleted),
+  whoever the recipe says wrote it.
 - ``not_verified``: each class of checks that left no evidence on the delivered
   app, as ``{"check", "reason", "configured_off"}`` with a fixed reason:
   ``requirements`` (not checked against the request), ``runtime`` (never
   started), ``records`` (no record could be created through the API) or
   ``build`` (the frontend was never built). ``configured_off`` is true when the
   server has that check switched off; such an entry is a property of the server
-  and changes neither the outcome nor the ``stop_message``. It is also true for
-  ``runtime`` with the reason ``no check can start this kind of backend`` (a
-  server no check starts, see :ref:`spec-driven-not-verified`): the outcome stays
-  as it is, and a run with nothing else to say gets the ``stop_message`` ``The app
+  and changes neither the outcome nor the ``stop_message``. Compiled sources that
+  nothing on the server compiled (a language it has no compiler for, such as Dart,
+  or Java whose dependencies ``javac`` cannot see) are one such ``build`` entry, for
+  example ``nothing on this server compiled its Dart code``; their finding also counts
+  in the done event's ``notConfirmedCount``, and ``build`` is in its ``checksOff``. ``runtime`` with the
+  reason ``no check can start this kind of backend`` (a server no check starts, see
+  :ref:`spec-driven-not-verified`), or ``no check can run this kind of program`` (a
+  command-line tool or another program), is a limit of the kind of program, not a
+  server setting: it carries ``"kind_limit": true`` and ``configured_off`` false. The
+  outcome stays as it is, and a run with nothing else to say gets the ``stop_message`` ``The app
   was generated, but its runtime could not be checked: no check can start this
   kind of backend.`` A finished run with
   another entry and no blocker ends ``completed_unverified``, and its
   ``stop_message`` names them: ``The app was generated, but it was not checked
-  against your request (too little time was left).``
+  against your request (too little time was left).`` ``records`` with the reason
+  ``no check creates records in this kind of backend`` (a Django project that passed
+  the Django startup check) has ``configured_off`` true and changes neither.
+- ``workflows_run``: the API workflows that ran against the app (passed or
+  failed), a modify run's replayed ones that passed included. 0 means no requirement was confirmed by running the app; the outcome
+  does not count it (see :ref:`spec-driven-not-verified`), and
+  ``BESSER_GENERATION.md`` then has a *Not run* line.
 - ``lines``: the lines of the delivered files by author, as in the run's Agent
-  Trace record: ``total``, ``generator``, ``ai``, ``human``, ``unknown``, and
-  ``ai_this_run`` (the part of ``ai`` this run wrote). ``null`` when the run has
+  Trace record: ``total``, ``generator``, ``ai``, ``human``, ``unknown``,
+  ``package_manager``, ``ai_external``, and ``ai_this_run`` (the part of ``ai``
+  this run wrote). ``null`` when the run has
   no Agent Trace record.
-- ``besser_version``, ``besser_build`` and ``request_chars`` (the request itself
-  is ``instructions``).
+- ``attribution``: how line attribution went (see :ref:`spec-driven-agent-trace`).
+- ``besser_version``, ``besser_build``, ``request_chars`` and ``request_sha256``
+  (``sha256:<hex>`` of the request; the request itself is ``instructions``).
+- ``run_id``; ``started_at`` and ``ended_at``, the run's wall-clock start and
+  packaging time in UTC (ISO 8601; a commit's date is when it was pushed); and
+  ``seed_source``, what a modify run was seeded from: ``{"kind", "run_id",
+  "commit_sha"}`` with ``kind`` ``workspace`` (the base run's kept workspace),
+  ``download`` (its download, once the workspace was gone) or ``github`` (a
+  GitHub import, whose run id is minted at import and has no record of its own;
+  ``commit_sha`` is the imported commit). ``null`` for a run not seeded.
+- ``excluded_from_delivery``: what the download and a GitHub push leave out by
+  name (dependency and build folders, caches such as ``.ruff_cache`` and
+  ``.mypy_cache``, ``.coverage``, databases, logs, archives), as
+  ``{"paths", "count"}``: folders end in ``/``, at most 50 paths are listed and
+  ``count`` has them all. Files the app wrote while it was test-run are listed
+  apart, in the recipe's ``runtime_files_removed``.
 
 The section is built from the run's own counters, never from a recipe on disk: a
 modify run that fails before writing its recipe still has the seeded base's,
-so packaging also replaces the recipe's ``usage`` with this run's. The section
+so packaging also replaces the recipe's ``usage`` with this run's. The recipe's
+``record_run_id`` names the run that wrote its other top-level fields
+(``instructions``, ``history``, ``tool_calls``, ``llm_model``): this run's id, or
+the base run's when this run failed before writing its own. A resumed run's
+``usage`` has ``seeded_cost_usd``: the cost of the attempts before the resume,
+which ``estimated_cost_usd`` includes and the token counts do not.
+
+The recipe's ``open_items`` follows what each run left open across runs. Each
+entry is ``{"id", "kind", "state", "what", "first_seen_run", "last_seen_run"}``:
+``id`` is ``oi-`` and 12 hex digits of the sha256 of its kind and text, so the same
+item keeps its id from run to run; ``kind`` is the verification report's
+(``requirement``, ``check``, ``api_workflow``); ``state`` is ``not_met``,
+``failed`` or ``not_confirmed`` (the report's checked-and-not-met, ran-and-failed
+and not-confirmed items, uncapped), ``blocker`` (a blocker the report lists no item
+for), ``dropped`` or ``closed``. A modify run carries its seed's entries on: one it no longer
+has is ``closed`` with ``closed_in_run``, unless it names a checklist item this
+run dropped: then it is ``dropped`` with that item's ``reason``, since nothing did
+or checked it. One that comes back is open again and keeps its ``first_seen_run``.
+Open entries come first, then the ones dropped or closed by this run, then older
+dropped and closed ones, at most 100 in all, each ``what`` at most 200
+characters. ``BESSER_GENERATION.md`` and ``AGENTS.md`` still list each run's own.
+
+The recipe's ``secret_findings`` is the number of secrets packaging redacted or
+removed; ``secret_findings_detail`` says where and what kind, never the values:
+``{"count", "removed_files", "redacted_files", "kinds", "recipe_redactions"}``.
+``kinds`` names each kind found (``env_file`` for a removed ``.env``,
+``own_api_key``, ``env_assignment``, ``provider_token``, ``private_key``,
+``database_password``, or a gitleaks rule id), and ``recipe_redactions`` counts
+what was redacted in the recipe itself, which is redacted as the last step
+before it is written: the user's key, the server's tokens and token-shaped
+values, but not the ``.env`` name rule, so a request line such as
+``PASSWORD_MIN_LENGTH=8`` stays as it was. The run workspace's absolute path
+never appears in the recipe: paths under it are written relative to it.
+
+The recipe's ``usage`` also says how its cost was reached. ``token_basis``:
+``input_tokens`` excludes cache reads (``cache_read_tokens``) and cache writes
+(``cache_creation_tokens``), and ``total_tokens`` is the sum of the four.
+``cost_kind`` is ``estimate`` (tokens times the rates below). ``pricing`` is the
+rate of ``model``: ``input``, ``output``, ``cache_write`` and ``cache_read`` in
+``currency`` (``USD``) per ``per_tokens`` (1,000,000) tokens, and ``source``:
+``route_prices`` (the gateway's rate in the model catalog), ``free_local`` ($0),
+``catalog`` (a rate the deployment's catalog sets), ``published`` (the vendored
+public price table), ``builtin_table`` or ``default`` (the gpt-4o rate of a
+model nobody priced). ``table_sha256`` names the version of the table the rate
+was read from: the vendored table, the catalog's rates, or the built-in table
+(for ``builtin_table`` and ``default``); a ``free_local`` rate has none.
+``route_kind`` says who pays for the route the rate was priced for: ``vendor``,
+``server_paid_gateway`` (only a ``:free`` / ``-free`` id is $0 there) or
+``self_hosted`` (see :doc:`models`). Only when they apply:
+``by_model``, when another model was billed (a fallback or a per-call planning
+model), with each model's ``api_calls``, token counts, ``pricing`` and
+``estimated_cost_usd`` (their costs plus ``seeded_cost_usd`` give the run's
+``estimated_cost_usd``); ``model_hops``, each fallback switch as ``{"model",
+"reason", "from_api_call"}`` with ``reason`` ``quota_exhausted``,
+``key_rejected`` or ``unavailable``, plus a ``skipped_same_gateway_quota``
+entry for each chain model passed over without a request because its gateway
+account's plan was spent; and ``provider_reported_cost_usd`` with
+``provider_reported_api_calls``, the sum of the costs the provider's responses
+carried (an aggregator's ``usage.cost``); and ``estimated_token_api_calls``,
+the calls the endpoint reported no usage for, whose tokens were guessed from
+the characters sent and received. Model names in ``usage`` follow the
+``models`` rule above; per-model entries that share a label are summed. The section
 holds fixed values and fixed sentences only, never an error's text, so it holds
 no key, no user e-mail, no server path and no host name. ``BESSER_GENERATION.md`` shows
 its mode, end and model in the *This run* section.
+
+A repository can hold three usage records whose input tokens are counted on
+different bases, so they cannot be added or compared as they are:
+
+- A run's ``usage`` (the recipe, and the copy in its Agent Trace record):
+  ``input_tokens`` excludes cache reads and cache writes, which are
+  ``cache_read_tokens`` and ``cache_creation_tokens``, as ``token_basis`` says.
+- The modeling assistant's usage, which the editor keeps in
+  ``buml/diagrams.json`` as ``project.assistantUsage`` (one total per copy of
+  the project, summed from each turn's ``llmUsage``): ``inputTokens`` includes
+  the cache reads, and ``cachedTokens`` is the part of ``inputTokens`` read from
+  a prompt cache. It has no ``token_basis`` field.
+- The run trace (``.besser_trace_model.json``, only with traceability on): an
+  LLM ``ToolCall``'s ``input_tokens`` is every token the call read, fresh input
+  plus cache reads and cache writes.
+
+To put them on one basis, use ``input_tokens + cache_read_tokens`` for a run, or
+``inputTokens - cachedTokens`` for the assistant; a run trace call's
+``input_tokens`` matches a run's ``input_tokens + cache_read_tokens +
+cache_creation_tokens``.
 
 The worker logs one line when a run starts and one when it ends, with the same
 names: ``spec-driven run start run_id=... mode=... base_run_id=... key_tier=...
@@ -645,9 +1023,17 @@ lines_generator=... lines_ai=... lines_human=... lines_unknown=...
 lines_ai_this_run=... archive_written=...``: the token counts under the recipe's
 ``usage`` names, the line counts as in ``lines``, and ``-`` for a value the run
 does not have (``not_verified`` and ``checks_off`` list classes, comma-separated).
-``outcome`` is ``completed``, ``completed_unverified``, ``completed_with_blockers``, ``cancelled``,
-``budget_stop`` or ``failed``. The ``done`` event carries the same ``outcome``; the run's stored
-status and its telemetry ``run_summary`` derive from it. Neither line carries the request or the key.
+``outcome`` is ``completed``, ``completed_unverified``, ``completed_with_blockers``, ``no_change``,
+``cancelled``, ``budget_stop`` or ``failed``. The ``done`` event carries the same ``outcome``, except
+that a ``no_change`` run's is the outcome it would otherwise have (its ``changedFileCount`` is 0);
+the run's stored status and its telemetry ``run_summary`` derive from it. Neither line carries the request or the key.
+The runner derives all of these from one record the engine builds when the run returns,
+``RunOutcome`` (``besser/spec_driven_agent/outcome.py``, from ``LLMOrchestrator.run_outcome()``):
+why Phase 2 stopped (``StopReason``, a closed set of ten values; a value outside it fails the run
+instead of reading ``completed``), whether it ended cleanly, why Phase 3 ended and whether it was
+interrupted, the final findings and the gaps. The run log's ``run_end`` record carries the turns,
+the estimated cost and the number of findings, and, for a fresh or a resumed run, the number of
+unresolved blockers.
 They are written by the ``besser.spec_driven.runs`` logger, which the backend
 gives a handler of its own at startup: its other ``INFO`` records have none.
 
@@ -682,16 +1068,63 @@ the delivered tree; otherwise without one, so it is not replayed), to
 ``.besser_api_workflows.json`` (at most ten, and at most 128 KiB: a workflow that
 does not fit is left out whole, with a warning). It travels with the app like the
 recipe, and a modify run reads it back (a file over the bound, or one holding an
-invalid definition, is ignored). After Phase 3 a modify run runs each workflow
-that passed on the previous version once on the delivered tree, unless the run
-kept one under the same id. One that fails now is ``regression to confirm: api
-scenario <id> passed on the previous version and fails now: ...``: not confirmed,
-never a blocker and never repaired, since the requested change may have meant it.
+invalid definition, is ignored). Every Phase 3 check and re-check of a modify
+run (not ``validate_app``) runs each workflow that passed on the previous version
+once on the tree it checks, unless the run kept one under the same id; a tree
+already checked, or one restored, is not run again. Each is also run once at the
+start of the run on the previous version's own tree, before the run changes it
+(a resume keeps that result): one that fails there now too, at an earlier
+request than on the checked tree or at the same one the same way, depends on
+more than the code (a date it holds that is no longer today, say), and is no
+regression of this run; it counts as evidence of
+nothing and is kept for the next run. One that fails now is a
+blocker, ``regression: api scenario <id> passed on the previous version and fails
+now: ...``, with its failure, its requests (header values hidden) and what to do: the fix attempts work
+on it like any blocker, and an attempt that breaks such a workflow is not kept.
+If the request meant that change, the agent runs the corrected workflow with
+``test_api`` under the same ``scenario_id`` and a ``correction_reason``, which
+replaces it. Until the run runs or retires one under its id, a workflow of the
+previous version is one of ``test_api``'s own: ``list`` shows it
+(``previous_version``), ``get`` returns its requests and its latest replay
+report, ``run`` with its id alone replays it (it stays the previous version's
+workflow, so one that still fails is still a regression), a changed definition needs a
+``correction_reason`` (and keeps the requests that passed in that replay), and
+``retire`` stops its replay. A replacement does not count against the ten
+workflows a run keeps. One the repair
+does not remove ends the run ``completed_with_blockers``. When Phase 3 did not
+check the delivered tree (it was skipped), the workflows are run on it after
+Phase 3, with the same result.
+One that passes on the delivered tree and created a record it read back settles a
+create the startup check could not try on that route, as a workflow of the run does.
+One whose first failing request is about what this run's request removed or
+renamed is instead retired by the request (``api_scenarios_retired`` with
+``retired_by: request``) and left out of the report: a class the model change
+removed or renamed named in its path; an attribute or association end it removed
+or renamed in its body, or in an expected field (``x_id`` names the end ``x``), and
+a literal it removed as a value, on a path naming a class that holds it (its class
+or a subclass, for a literal a class with an attribute of its enumeration); an
+attribute of an association class also on its link routes (a path naming its
+association's ends or their classes, e.g. ``POST /event/{id}/attendees/{id}/``),
+in the body at any depth, unless a class the path names has an attribute of that
+name; or a file
+the run removed that a requirement the request replaces cited, or that a checklist
+item of this run deleted with ``delete_file`` and then closed, named in its path
+(an item that only names the file does not retire it).
+One whose first failing request leaves out an attribute the model change added as
+required, or made required (not optional, no default), is retired the same way when
+that request is a write expected to succeed, on a path naming a class that holds
+the attribute (its class or a subclass; for an association class, its association's
+ends or their classes, the link routes), and the app refused it with 400 or 422
+naming the attribute: for example a link of an attendee to an event without the
+``ticketType`` the model change added to the association class ``Registration``.
 None is run when the delivered tree's backend does not start (that is reported on
-its own, also when the previous version already had that failure). One whose
+its own, also when the previous version already had that failure), and none after
+a cancel or once the checks are out of time (asked before each one); those not run
+are kept for the next run. One whose
 backend folder the delivered tree no longer has is dropped, with a log line.
-Those that pass, or that no check could run (the backend did not boot, or the
-probe found nothing to start), are written again for the next run; one that
+Those that pass, that no check could run (the backend did not boot, or the
+probe found nothing to start), or that fail on the previous version too, are
+written again for the next run; one that
 failed is not. One saved without a status (its last pass was on an earlier tree
 of its run) is not replayed and is written again as it is.
 

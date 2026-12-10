@@ -90,3 +90,30 @@ def test_the_new_recovery_is_returned_as_the_next_base_not_the_users_diagram(cli
     body = _resync(client, base, ours, SHOP + COUPON_TABLE)
     assert "coupon" in _names(body["recovery"])
     assert body["recovery"]["elements"]["db:table:tag"]["name"] == "tag"
+
+
+def test_defaults_the_editor_adds_on_its_own_are_not_a_manual_edit(client):
+    base = _import(client)
+    ours = copy.deepcopy(base)
+    for element in ours["elements"].values():
+        element.update({"code": "", "visibility": "public", "implementationType": "none"})
+    ours["elements"]["db:column:tag:label"]["name"] = "label_type"
+    body = _resync(client, base, ours, SHOP + COUPON_TABLE)
+    assert body["origins"]["db:column:tag:label"] == "manual"
+    assert body["origins"]["db:table:customer"] == "source"
+
+
+def test_a_source_change_reaches_an_element_the_editor_has_decorated_without_a_conflict(client):
+    base = _import(client)
+    ours = copy.deepcopy(base)
+    for element in ours["elements"].values():
+        element.update({"code": "", "visibility": "public", "implementationType": "none"})
+    ours["elements"]["db:table:tag"].pop("stereotype", None)
+    source = SHOP.replace("label VARCHAR(30) NOT NULL", "label INT NOT NULL", 1)
+    assert source != SHOP
+    body = _resync(client, base, ours, source)
+    label = body["model"]["elements"]["db:column:tag:label"]
+    assert label["attributeType"] == "int"
+    assert label["code"] == "" and label["visibility"] == "public"
+    assert body["conflicts"] == []
+    assert "db:column:tag:label" in {c["elementId"] for c in body["changes"]}

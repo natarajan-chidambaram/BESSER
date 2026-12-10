@@ -67,6 +67,25 @@ def _content(value: Any) -> Any:
     return value
 
 
+# The editor drops this stereotype from an enumeration when it opens it: its type already says so.
+_ENUMERATION_STEREOTYPE = "enumeration"
+
+
+def _holds(imported: Any, current: Any) -> bool:
+    """Whether ``current`` still says what the import said. The editor fills in defaults of its own on every
+    element it opens (``code``, ``visibility``...); a value the import left empty claims nothing either."""
+    if imported is None:
+        return True
+    if isinstance(imported, list):
+        return isinstance(current, list) and len(imported) == len(current) and all(
+            _holds(a, b) for a, b in zip(imported, current))
+    if isinstance(imported, dict):
+        now = current if isinstance(current, dict) else {}
+        return all(_holds(v, now.get(k)) for k, v in imported.items()
+                   if k not in OURS_WINS_KEYS and not (k == "stereotype" and v == _ENUMERATION_STEREOTYPE))
+    return imported == current
+
+
 def source_changes(base: dict, theirs: dict) -> List[Dict[str, Any]]:
     """What the source changed since the last import, by element id: added, removed or changed."""
     changes: List[Dict[str, Any]] = []
@@ -89,7 +108,7 @@ def element_origins(base: dict, ours: dict) -> Dict[str, str]:
         old, mine = base.get(section) or {}, ours.get(section) or {}
         for key, element in mine.items():
             if key.startswith(SOURCE_ID_PREFIX) or key in old:
-                same = key in old and _content(old[key]) == _content(element)
+                same = key in old and _holds(old[key], element)
                 origins[key] = "source" if same else "manual"
             else:
                 origins[key] = "manual"  # drawn by the user
