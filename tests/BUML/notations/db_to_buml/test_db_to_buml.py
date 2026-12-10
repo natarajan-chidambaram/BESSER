@@ -291,8 +291,9 @@ def test_an_id_of_an_awkward_or_long_name_stays_unique_and_editor_valid():
 def test_the_editor_class_diagram_keeps_the_recovered_ids(shop):
     """The trace refers to elements by these ids, so the diagram must keep them."""
     diagram = class_buml_to_json(shop.model)
-    assert {"db:table:customer", "db:column:customer:name"} <= set(diagram["elements"])
-    assert "db:fk:order:customer_id" in diagram["relationships"]
+    ids = {n["id"] for n in diagram["nodes"]} | {r["id"] for n in diagram["nodes"] for r in n["data"]["attributes"]}
+    assert {"db:table:customer", "db:column:customer:name"} <= ids
+    assert "db:fk:order:customer_id" in {e["id"] for e in diagram["edges"]}
 
 
 # --- the trace -----------------------------------------------------------------------------------

@@ -29,9 +29,45 @@ from besser.utilities.web_modeling_editor.backend.services.reverse_engineering.d
 
 logger = logging.getLogger(__name__)
 
-_SECTIONS = ("elements", "relationships")  # the id-keyed parts of a class diagram
+_SECTIONS = ("elements", "relationships")  # the id-keyed parts a class diagram is merged in (see ``flatten``)
+# The rows a class node holds, each with its own id, and the type the change report names them by.
+_ROW_TYPES = {"attributes": "ClassAttribute", "methods": "ClassMethod", "literals": "ClassEnumerationLiteral"}
+_DIAGRAM_PARTS = ("nodes", "edges")
 # Ids the importer derives from the source. Others (a comment box) get a new random id on every read.
 SOURCE_ID_PREFIX = "db:"
+
+
+def flatten(diagram: dict) -> dict:
+    """A v4 class diagram as id-keyed ``elements`` (class nodes and their rows) and ``relationships`` (edges), the
+    parts that are merged one by one, plus every other key as it is. A node keeps the ids of its rows in its data;
+    a row becomes an element of its own, with its ``owner``."""
+    elements: Dict[str, Any] = {}
+    for node in diagram.get("nodes") or []:
+        data = dict(node.get("data") or {})
+        for kind, row_type in _ROW_TYPES.items():
+            rows = data.get(kind)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                elements[row["id"]] = {"type": row_type, "name": row.get("name"), "owner": node["id"], "_row": kind, "row": row}
+            data[kind] = [row["id"] for row in rows]
+        elements[node["id"]] = {**node, "data": data}
+    return {**{k: v for k, v in diagram.items() if k not in _DIAGRAM_PARTS},
+            "elements": elements, "relationships": {e["id"]: e for e in diagram.get("edges") or []}}
+
+
+def unflatten(flat: dict) -> dict:
+    """The v4 class diagram of what ``flatten`` made."""
+    elements = flat.get("elements") or {}
+    nodes = []
+    for node in (e for e in elements.values() if "_row" not in e):
+        data = dict(node.get("data") or {})
+        for kind in _ROW_TYPES:
+            if kind in data:
+                data[kind] = [elements[i]["row"] for i in data[kind] if i in elements]
+        nodes.append({**node, "data": data})
+    return {**{k: v for k, v in flat.items() if k not in _SECTIONS},
+            "nodes": nodes, "edges": list((flat.get("relationships") or {}).values())}
 
 
 def _merge_section(base: dict, ours: dict, theirs: dict, section: str, conflicts: List[str]) -> dict:
@@ -96,8 +132,9 @@ def source_changes(base: dict, theirs: dict) -> List[Dict[str, Any]]:
             kind = ("added" if key not in old else "removed" if key not in new else
                     "changed" if _content(old[key]) != _content(new[key]) else None)
             if kind:
+                name = element.get("name") or (element.get("data") or {}).get("name") or key
                 changes.append({"kind": f"{str(element.get('type', section)).lower()}_{kind}", "elementId": key,
-                                "name": element.get("name") or key, "ownerId": element.get("owner")})
+                                "name": name, "ownerId": element.get("owner")})
     return changes
 
 
@@ -118,7 +155,7 @@ def element_origins(base: dict, ours: dict) -> Dict[str, str]:
 def _sqlite_schema(diagram: dict, title: str):
     """The SQLite schema the SQL generator writes for a class diagram, read back."""
     try:
-        model = process_class_diagram({"title": title, "model": diagram})
+        model = process_class_diagram({"title": title, "model": unflatten(diagram)})
     except Exception as exc:
         logger.warning("Re-sync: a diagram could not be read (%s)", type(exc).__name__)
         raise ConversionError("The diagram to re-sync could not be read.") from exc
@@ -137,14 +174,14 @@ def resync_class_diagram(request: DbResyncRequest):
     """Merged diagram, deviations of the new read, its trace, the source's changes, conflicts, unchanged flag, origins,
     migration and the new recovery (the next base)."""
     theirs_model, warnings, trace = db_to_domain_model(request)
-    theirs = {**class_buml_to_json(theirs_model), "type": "ClassDiagram"}
-    changes = source_changes(request.base, theirs)
+    theirs_diagram = {**class_buml_to_json(theirs_model), "type": "ClassDiagram"}
+    base, ours, theirs = flatten(request.base), flatten(request.ours), flatten(theirs_diagram)
+    changes = source_changes(base, theirs)
+    origins = element_origins(base, ours)
     if not changes:  # nothing changed in the source: the user's diagram is the answer
-        return (request.ours, warnings, trace, changes, [], True, element_origins(request.base, request.ours), Migration(),
-                theirs)
-    merged, conflicts = merge_class_diagrams(request.base, request.ours, theirs)
+        return request.ours, warnings, trace, changes, [], True, origins, Migration(), theirs_diagram
+    merged, conflicts = merge_class_diagrams(base, ours, theirs)
     if conflicts:
         logger.warning("Re-sync: %d element(s) changed on both sides; the user's version is kept", len(conflicts))
-    migration = forward_migration(request.base, merged, theirs_model.name)
-    return (merged, warnings, trace, changes, conflicts, False, element_origins(request.base, request.ours),
-            migration, theirs)
+    migration = forward_migration(base, merged, theirs_model.name)
+    return unflatten(merged), warnings, trace, changes, conflicts, False, origins, migration, theirs_diagram
