@@ -10,7 +10,7 @@ SHOP = (Path(__file__).parents[3] / "BUML" / "notations" / "db_to_buml" / "shop_
 
 
 def _classes(response):
-    return {e["name"] for e in response.json()["model"]["elements"].values() if e.get("type") == "Class"}
+    return {n["data"]["name"] for n in response.json()["model"]["nodes"] if n.get("type") == "class"}
 
 
 def test_a_dump_gives_a_class_diagram_and_its_deviations(client):
@@ -66,4 +66,5 @@ def test_the_response_carries_the_trace_of_the_recovery(client):
     targets = {a["id"]: a["elementId"] for a in trace["artifacts"] if "elementId" in a}
     linked = {targets[link["targetId"]] for link in trace["traceLinks"]}
     assert "db:column:customer:email" in linked
-    assert "db:column:customer:email" in body["model"]["elements"]
+    members = {row["id"] for node in body["model"]["nodes"] for row in node["data"].get("attributes", [])}
+    assert "db:column:customer:email" in members
