@@ -23,7 +23,7 @@ __all__ = ["Difference", "check_fidelity", "unexplained"]
 
 # A difference in the columns, keys or constraints of a table that these deviations explain.
 _STRUCTURAL = frozenset({
-    DeviationKind.GENERATED_NAME, DeviationKind.COMPOSITE_KEY, DeviationKind.KEY_IS_FOREIGN, DeviationKind.RENAMED,
+    DeviationKind.GENERATED_NAME, DeviationKind.COMPOSITE_KEY, DeviationKind.RENAMED,
     DeviationKind.NO_PRIMARY_KEY, DeviationKind.FK_SKIPPED, DeviationKind.FK_TARGET,
 })
 _TYPE_DEVIATIONS = frozenset({DeviationKind.TYPE_DETAIL, DeviationKind.TYPE_FALLBACK})
@@ -163,7 +163,9 @@ def _canonical_type(text: str) -> str:
 def _compare_column(table: TableInfo, column: ColumnInfo, other: ColumnInfo, structural: _Rule):
     obj = column.source.object
     in_key, other_in_key = column.name in table.primary_key, other.primary_key
-    if in_key != other_in_key:
+    # A key column that is also a foreign key is the association: the generated `id` is the key by design.
+    is_foreign = any(column.name in fk.columns for fk in table.foreign_keys)
+    if in_key != other_in_key and not is_foreign:
         yield ("primary_key_changed", table.name, obj, f"primary key: {in_key} -> {other_in_key}", structural)
     if column.nullable != other.nullable:
         yield ("nullable_changed", table.name, obj, f"nullable: {column.nullable} -> {other.nullable}",

@@ -230,3 +230,31 @@ def test_a_nullable_column_that_becomes_mandatory_is_not_explained_by_an_unrelat
     result = db_to_buml(source, kind="ddl", model_name="m")
     found = unexplained(check_fidelity(result.snapshot, read_ddl(regenerated, "sqlite"), result.deviations))
     assert [(d.kind, d.object) for d in found] == [("nullable_changed", "c.email")]
+
+
+def test_a_delimiter_block_is_kept_as_unread_and_the_tables_around_it_are_read():
+    """A mysqldump holds triggers and routines in ``DELIMITER`` blocks, which sqlglot cannot split."""
+    dump = (
+        "CREATE TABLE a (id INT PRIMARY KEY);\n"
+        "DELIMITER ;;\n"
+        "CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN\n"
+        "  UPDATE a SET id = id; END ;;\n"
+        "DELIMITER ;\n"
+        "CREATE TABLE b (id INT PRIMARY KEY, a_id INT, FOREIGN KEY (a_id) REFERENCES a (id));\n"
+        "DELIMITER //\n"
+        "CREATE PROCEDURE p() BEGIN SELECT 1; END //\n"
+        "DELIMITER ;\n"
+    )
+    snapshot = read_ddl(dump)
+    assert [table.name for table in snapshot.tables] == ["a", "b"]
+    assert [(ref.line, ref.object.split()[1]) for ref in snapshot.unread] == [(3, "TRIGGER"), (8, "PROCEDURE")]
+    assert [table.source.line for table in snapshot.tables] == [1, 6]
+
+
+def test_a_unique_with_a_foreign_key_column_says_so():
+    result = db_to_buml(
+        "CREATE TABLE p (id INT PRIMARY KEY);"
+        "CREATE TABLE c (id INT PRIMARY KEY, d INT NOT NULL, p_id INT NOT NULL, UNIQUE (d, p_id), "
+        "FOREIGN KEY (p_id) REFERENCES p (id));", kind="ddl", model_name="m")
+    unique = [d for d in result.deviations if d.kind == DeviationKind.UNIQUE]
+    assert len(unique) == 1 and "p_id is a foreign key column" in unique[0].detail

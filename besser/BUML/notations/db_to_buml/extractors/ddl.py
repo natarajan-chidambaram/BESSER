@@ -45,6 +45,11 @@ _HARMLESS = (exp.Insert, exp.Drop, exp.Set, exp.Use, exp.Semicolon, exp.Transact
 _FK_ACTION = re.compile(r"^ON\s+(DELETE|UPDATE)\s+(.+)$", re.IGNORECASE)
 # What ``Command`` statements are not worth a warning: session setup and locking in a dump.
 _HARMLESS_COMMANDS = frozenset({"SET", "LOCK", "UNLOCK", "USE", "START", "BEGIN", "COMMIT", "PRAGMA"})
+# A mysql client block ``DELIMITER //`` ... ``DELIMITER ;``: how a dump holds a trigger or a routine, whose body has
+# semicolons of its own, so sqlglot cannot split it. It is not a statement the server runs.
+_DELIMITER_BLOCK = re.compile(
+    r"^[ \t]*DELIMITER[ \t]+(?P<end>;{2,}|[^\s;]\S*)[ \t]*\n(?P<body>.*?)(?:^[ \t]*DELIMITER[ \t]+;[ \t]*$|\Z)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL)
 
 
 @dataclass
@@ -75,15 +80,38 @@ def read_ddl(text: str, dialect: str = "mysql", name: str = "dump.sql") -> Schem
     read = DDL_DIALECTS.get(dialect.lower())
     if read is None:
         raise ValueError(f"Unknown SQL dialect {dialect!r}: expected one of {sorted(set(DDL_DIALECTS))}.")
+    text, delimited = _blank_delimited_blocks(text)
     try:
         statements = sqlglot.parse(text, read=read)
     except SqlglotError as exc:
         raise ValueError(f"The SQL could not be parsed: {str(exc).splitlines()[0]}") from None
     reader = _Reader(read, name, text)
+    for line, statement_text in delimited:
+        reader.unread_text(statement_text, line)
     for statement in statements:
         if statement is not None:
             reader.read(statement)
     return reader.snapshot()
+
+
+def _blank_delimited_blocks(text: str) -> Tuple[str, List[Tuple[int, str]]]:
+    """``text`` with each ``DELIMITER`` block blanked (its newlines kept, so lines stay), and what the blocks held.
+
+    Returns the text and the ``(line, statement text)`` of every statement in the blocks.
+    """
+    delimited: List[Tuple[int, str]] = []
+
+    def blank(match: re.Match) -> str:
+        end, body = match.group("end"), match.group("body")
+        line = text.count("\n", 0, match.start("body")) + 1
+        for chunk in body.split(end):
+            if chunk.strip():
+                leading = len(chunk) - len(chunk.lstrip())
+                delimited.append((line + chunk.count("\n", 0, leading), chunk.strip()))
+            line += chunk.count("\n") + end.count("\n")
+        return re.sub(r"[^\n]", " ", match.group(0))
+
+    return _DELIMITER_BLOCK.sub(blank, text), delimited
 
 
 class _Reader:
@@ -118,6 +146,12 @@ class _Reader:
                 self.skipped(statement)
         elif not isinstance(statement, _HARMLESS):
             self.skipped(statement)
+
+    def unread_text(self, statement_text: str, line: int) -> None:
+        """A statement kept as text (a trigger or routine from a ``DELIMITER`` block): logged and kept as unread."""
+        shown = " ".join(statement_text.split())[:SKIPPED_TEXT_CHARS]
+        logger.warning("The SQL statement %r is not read, so what it defines is missing from the model.", shown)
+        self.unread.append(SourceRef(SOURCE_KIND, self.uri, shown, line))
 
     def skipped(self, statement: exp.Expression) -> None:
         """A statement (or part of one) that is not read: logged, and kept in the snapshot as a deviation."""
