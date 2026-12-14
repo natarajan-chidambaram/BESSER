@@ -16,6 +16,7 @@ no credential.
 from __future__ import annotations
 
 import hashlib
+import logging
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -30,6 +31,8 @@ from besser.BUML.notations.db_to_buml.snapshot import (
 )
 
 __all__ = ["TOOL_NAME", "recovery_trace"]
+
+logger = logging.getLogger(__name__)
 
 TOOL_NAME = "db_to_buml"
 
@@ -56,30 +59,54 @@ def _fk_text(fk: ForeignKeyInfo) -> str:
     return text
 
 
-class _Sources:
-    """The CodeArtifact of each database item, under its table's, under the schema's."""
+# A dump larger than this is not kept in the trace: the project would carry megabytes of INSERT rows.
+MAX_SOURCE_TEXT_CHARS = 1_000_000
 
-    def __init__(self, snapshot: SchemaSnapshot):
+
+def statement_end_line(text: str, first_line: int) -> int:
+    """The line a statement that starts on ``first_line`` ends on: the first line that ends with ``;``."""
+    lines = text.split("\n")
+    for number in range(first_line, len(lines) + 1):
+        if lines[number - 1].split("--")[0].rstrip().endswith(";"):
+            return number
+    return first_line
+
+
+class _Sources:
+    """The CodeArtifact of each database item, under its table's, under the schema's.
+
+    ``text`` is the dump the items were read from (None for a live database): the file artifact keeps it, so
+    a reader of the trace sees the lines each table was read from.
+    """
+
+    def __init__(self, snapshot: SchemaSnapshot, text: Optional[str] = None):
         self.artifacts: List[CodeArtifact] = []
         self.by_ref: Dict[SourceRef, CodeArtifact] = {}
+        self.text = text if text is not None and len(text) <= MAX_SOURCE_TEXT_CHARS else None
+        if text is not None and self.text is None:
+            logger.warning("The dump is %d characters: its text is not kept in the trace, so the source lines are not shown.",
+                           len(text))
         root = self.add(snapshot.source, snapshot.schema or snapshot.source.uri,
-                        f"{snapshot.dialect} schema {snapshot.schema or ''}".strip(), None)
+                        self.text if self.text is not None
+                        else f"{snapshot.dialect} schema {snapshot.schema or ''}".strip(), None)
         for table in snapshot.tables:
             self.table(table, root)
         for view in snapshot.views:
             self.add(view, view.object, f"VIEW {view.object}", root)
 
-    def add(self, ref: SourceRef, name: str, content: str, parent: Optional[CodeArtifact]) -> CodeArtifact:
+    def add(self, ref: SourceRef, name: str, content: str, parent: Optional[CodeArtifact],
+            end_line: Optional[int] = None) -> CodeArtifact:
         artifact = self.by_ref.get(ref)
         if artifact is None:
-            artifact = CodeArtifact(name, ref.uri, _sha256(content), content=content,
-                                    start_line=ref.line, end_line=ref.line, parent=parent)
+            artifact = CodeArtifact(name, ref.uri, _sha256(content), content=content, start_line=ref.line,
+                                    end_line=end_line or ref.line, parent=parent)
             self.by_ref[ref] = artifact
             self.artifacts.append(artifact)
         return artifact
 
     def table(self, table: TableInfo, root: CodeArtifact):
-        artifact = self.add(table.source, table.name, f"TABLE {table.name}", root)
+        end = statement_end_line(self.text, table.source.line) if self.text and table.source.line else None
+        artifact = self.add(table.source, table.name, f"TABLE {table.name}", root, end)
         for column in table.columns:
             self.add(column.source, f"{table.name}.{column.name}", _column_text(column), artifact)
         for fk in table.foreign_keys:
@@ -111,6 +138,8 @@ def _model_artifacts(model: DomainModel) -> List[ModelArtifact]:
             owner = add(model_type, root)
             for literal in sorted(model_type.literals, key=lambda lit: lit.id or lit.name):
                 add(literal, owner)
+    for constraint in sorted(model.constraints, key=lambda c: c.id or c.name):
+        add(constraint, root)
     for association in sorted(model.associations, key=lambda a: a.id or a.name):
         owner = add(association, root)
         for end in sorted(association.ends, key=lambda e: e.id or e.name):
@@ -119,10 +148,10 @@ def _model_artifacts(model: DomainModel) -> List[ModelArtifact]:
 
 
 def recovery_trace(snapshot: SchemaSnapshot, recovery: Recovery, *, actor_name: str, tool_version: str,
-                   started_at: datetime, ended_at: datetime) -> TraceModel:
+                   started_at: datetime, ended_at: datetime, source_text: Optional[str] = None) -> TraceModel:
     """The trace fragment of mapping ``snapshot`` to ``recovery.model`` (``project_id`` None:
-    the caller merges it into the project trace)."""
-    sources = _Sources(snapshot)
+    the caller merges it into the project trace). ``source_text`` is the dump the snapshot was read from."""
+    sources = _Sources(snapshot, source_text)
     targets = _model_artifacts(recovery.model)
     by_element = {id(artifact.element): artifact for artifact in targets}
 

@@ -72,5 +72,6 @@ def db_to_buml(source: str, *, kind: str = "live", model_name: Optional[str] = N
     snapshot = read_live(source) if kind == "live" else read_ddl(source, dialect, name)
     recovery = snapshot_to_buml(snapshot, model_name)
     trace = recovery_trace(snapshot, recovery, actor_name=actor_name, tool_version=get_besser_version(),
-                           started_at=started_at, ended_at=datetime.now(timezone.utc))
+                           started_at=started_at, ended_at=datetime.now(timezone.utc),
+                           source_text=source if kind == "ddl" else None)
     return RecoveryResult(recovery.model, trace, recovery.deviations, snapshot)

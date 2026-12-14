@@ -14,7 +14,7 @@ from besser.BUML.metamodel.traceability import CodeArtifact, ModelArtifact, Mode
 from besser.generators.sql import SQLGenerator
 from besser.BUML.notations.db_to_buml.fidelity import check_fidelity, unexplained
 from besser.BUML.notations.db_to_buml import (
-    ColumnInfo, ForeignKeyInfo, DeviationKind, Rule, SchemaSnapshot, SourceRef, TableInfo, UniqueInfo, db_to_buml,
+    ColumnInfo, ForeignKeyInfo, DeviationKind, DeviationLimit, Rule, SchemaSnapshot, SourceRef, TableInfo, UniqueInfo, db_to_buml,
     element_id, map_column_type, public_uri, read_live, snapshot_to_buml,
 )
 from besser.utilities.buml_code_builder.trace_model_builder import trace_model_to_code
@@ -187,7 +187,8 @@ def test_what_the_model_cannot_hold_is_listed_as_deviations(shop):
     assert (DeviationKind.INDEX, "product.index(title)") in deviations
     assert deviations[(DeviationKind.FK_ACTION, "order.fk(customer_id)")].element_id == "db:fk:order:customer_id"
     assert (DeviationKind.VIEW, "vip_customer") in deviations
-    assert deviations[(DeviationKind.KEY_IS_FOREIGN, "profile")].element_id == "db:table:profile"
+    # A primary key that is also a foreign key costs nothing: the generated `id` is the key, so it is no deviation.
+    assert not any(deviation.element_id == "db:table:profile" for deviation in shop.deviations)
 
 
 def _table(name, columns, primary_key=(), foreign_keys=(), unique=()):
@@ -245,6 +246,50 @@ def test_composite_and_missing_keys_and_keys_to_unknown_tables_are_deviations():
     assert (DeviationKind.NO_PRIMARY_KEY, "db:table:log") in kinds
     assert (DeviationKind.FK_SKIPPED, "db:table:line") in kinds
     assert not any(a.is_id for a in _class(recovery.model, "line").attributes)
+
+
+def test_a_composite_key_with_a_foreign_key_column_is_not_held_as_external_ids():
+    recovery = snapshot_to_buml(_snapshot(
+        _table("order", [("id", "INTEGER", False)], ("id",)),
+        _table("order_line", [("order_id", "INTEGER", False), ("pos", "INTEGER", False)], ("order_id", "pos"),
+               [(["order_id"], "order")])))
+    assert not any(a.is_external_id for a in _class(recovery.model, "order_line").attributes)
+    (deviation,) = [d for d in recovery.deviations if d.kind == DeviationKind.COMPOSITE_KEY]
+    assert deviation.limit == DeviationLimit.MODEL
+
+
+def test_a_composite_primary_key_is_held_as_external_ids():
+    recovery = snapshot_to_buml(_snapshot(
+        _table("product", [("sku", "TEXT", False), ("region", "TEXT", False), ("title", "TEXT", True)],
+               ("sku", "region"))))
+    product = _class(recovery.model, "product")
+    assert {a.name for a in product.attributes if a.is_external_id} == {"sku", "region"}
+    (deviation,) = [d for d in recovery.deviations if d.kind == DeviationKind.COMPOSITE_KEY]
+    assert deviation.limit == DeviationLimit.GENERATOR
+
+
+def test_a_mandatory_unique_column_is_an_external_id_and_a_nullable_one_stays_a_deviation():
+    recovery = snapshot_to_buml(_snapshot(
+        _table("account", [("id", "INTEGER", False), ("email", "TEXT", False)], ("id",), unique=[("email",)]),
+        _table("person", [("id", "INTEGER", False), ("email", "TEXT", True)], ("id",), unique=[("email",)])))
+    attribute = {cls: next(a for a in _class(recovery.model, cls).attributes if a.name == "email")
+                 for cls in ("account", "person")}
+    assert attribute["account"].is_external_id
+    assert not attribute["person"].is_external_id and attribute["person"].is_optional
+    (unique,) = [d for d in recovery.deviations if d.kind == DeviationKind.UNIQUE]
+    assert unique.element_id == "db:table:person" and "accepts NULL" in unique.detail
+
+
+def test_an_enumeration_is_a_deviation_for_sqlite_only():
+    snapshot = _snapshot(_table(
+        "t", [("id", "INTEGER", False), ("status", "TEXT", False, {"enum_values": ("a", "b")})], ("id",)))
+
+    def enum_deviations(dialect):
+        return [d for d in snapshot_to_buml(snapshot, target_dialect=dialect).deviations
+                if d.kind == DeviationKind.TYPE_DETAIL]
+
+    assert len(enum_deviations("sqlite")) == 1
+    assert enum_deviations("postgresql") == [] and enum_deviations("mysql") == []
 
 
 @pytest.mark.parametrize("type_text, expected, deviation", [
@@ -432,9 +477,19 @@ def test_names_b_uml_does_not_accept_are_renamed_and_listed(tmp_path):
     assert renamed == {"my table", "my table.first-name"}
 
 
-def test_a_check_constraint_is_a_deviation(tmp_path):
+def test_a_check_constraint_the_model_cannot_hold_is_a_deviation(tmp_path):
+    path = _sqlite_file(tmp_path / "k.db",
+                        "CREATE TABLE t (id INTEGER PRIMARY KEY, age INTEGER CHECK (age > 0 OR age = -1));")
+    assert any(deviation.kind == DeviationKind.CHECK and "age = -1" in deviation.detail
+               for deviation in db_to_buml(str(path)).deviations)
+
+
+def test_a_simple_check_constraint_is_held_as_ocl(tmp_path):
     path = _sqlite_file(tmp_path / "k.db", "CREATE TABLE t (id INTEGER PRIMARY KEY, age INTEGER CHECK (age > 0));")
-    assert any(deviation.kind == DeviationKind.CHECK and "age > 0" in deviation.detail for deviation in db_to_buml(str(path)).deviations)
+    result = db_to_buml(str(path))
+    assert [c.expression.split(": ")[1] for c in result.model.constraints] == ["self.age > 0"]
+    assert not [d for d in result.deviations if d.kind == DeviationKind.CHECK]
+    assert result.trace.validate(raise_exception=False)["success"]
 
 
 def test_an_empty_database_gives_an_empty_valid_model(tmp_path):
@@ -575,9 +630,10 @@ def _regenerated(result, tmp_path):
 
 
 FIDELITY_SCHEMA = RENAMING_SCHEMA + """
-    CREATE TABLE note (id INTEGER PRIMARY KEY, body VARCHAR(40) NOT NULL DEFAULT 'x', ord_id INTEGER,
+    CREATE TABLE note (id INTEGER PRIMARY KEY, body VARCHAR(40) NOT NULL DEFAULT 'x', ord_id INTEGER, code TEXT,
                        FOREIGN KEY (ord_id) REFERENCES ord (id) ON DELETE CASCADE, CHECK (length(body) > 0));
     CREATE UNIQUE INDEX ux_note_body ON note (body);
+    CREATE UNIQUE INDEX ux_note_code ON note (code);
     CREATE INDEX ix_note_ord ON note (ord_id);
     CREATE VIEW note_view AS SELECT id FROM note;
 """
@@ -618,3 +674,20 @@ def test_an_index_on_a_foreign_key_column_is_read_unless_mysql_added_it(tmp_path
                         "CREATE INDEX ix_b_a ON b (a_id);")
     (table,) = [t for t in read_live(path).tables if t.name == "b"]
     assert [index.columns for index in table.indexes] == [("a_id",)]
+
+
+def test_a_held_check_is_regenerated_and_is_no_difference(tmp_path):
+    result = db_to_buml(str(_sqlite_file(
+        tmp_path / "c.db", "CREATE TABLE t (id INTEGER PRIMARY KEY, age INTEGER, CHECK (age > 0));")))
+    differences = check_fidelity(result.snapshot, _regenerated(result, tmp_path), result.deviations)
+    assert [d for d in differences if d.kind.startswith("check")] == []
+
+
+def test_a_dump_is_kept_in_the_trace_with_the_lines_of_each_table():
+    dump = "CREATE TABLE a (\n id INT PRIMARY KEY,\n n VARCHAR(5)\n);\nCREATE TABLE b (\n id INT PRIMARY KEY\n);\n"
+    result = db_to_buml(dump, kind="ddl")
+    code = {artifact.name: artifact for artifact in result.trace.artifacts if hasattr(artifact, "start_line")}
+    assert code["dump.sql"].content == dump
+    assert (code["a"].start_line, code["a"].end_line) == (1, 4)
+    assert (code["b"].start_line, code["b"].end_line) == (5, 7)
+    assert (code["a.n"].start_line, code["a.n"].end_line) == (3, 3)
