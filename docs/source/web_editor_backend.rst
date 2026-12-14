@@ -671,6 +671,9 @@ Backend-side notes that do not belong in the contract:
 - ``/spec-driven/push-to-github``, ``/spec-driven/import-github-run`` and
   ``/spec-driven/import-generated-code`` require the ``X-GitHub-Session``
   header, like the other GitHub endpoints below.
+- ``/spec-driven/import-github-run`` answers a repo holding a ``.sql`` dump with ``source_import``: the dump's
+  ``kind``, ``dialect`` and ``name``, the ``warnings`` (what B-UML cannot hold) and the recovery ``trace``, whose source
+  artifact keeps the dump text so the editor's lineage view can show the lines of each table.
 - A run's owner is checked by ``run_access.allows``
   (``services/spec_driven/run_access.py``) on each run-scoped route, from the
   ``X-BESSER-Principal`` header (``RunPrincipalDep``) and the run's owner

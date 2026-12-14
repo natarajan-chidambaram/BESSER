@@ -62,6 +62,10 @@ Mapping rules
   columns are unique or are the primary key (one-to-one), else ``0..*``.
 * A link table (exactly two foreign keys and no other column) becomes a many-to-many
   association named after the table, instead of a class.
+* A ``CHECK`` that compares one column with a literal (``price > 0``, ``qty >= 1 AND qty <= 100``,
+  ``status = 'open'``) becomes an OCL invariant on the class (``context product inv price_ok: self.price > 0``),
+  the form the SQL generator writes back as a ``CHECK``. A check the reader cannot express this way (``OR``, ``IN``,
+  functions, two columns) stays a ``check`` deviation with the reason.
 
 Element ids
 -----------
@@ -114,7 +118,9 @@ The trace
 ``actor_name`` (``"user"`` by default) with the ``db_to_buml`` ``ModelGenerator``. It reads one
 ``CodeArtifact`` per database item (the schema, then each table and, under it, its columns,
 foreign keys, unique constraints, indexes and checks), whose content is the item as one line
-(``name VARCHAR(50) NOT NULL``). It writes one ``ModelArtifact`` per recovered element. Each
+(``name VARCHAR(50) NOT NULL``). A table's artifact spans its statement's lines. For a dump, the schema's artifact
+keeps the dump text (``source_text``, up to one million characters; a larger dump keeps none and a warning is
+logged), so the editor can show the lines each table was read from. It writes one ``ModelArtifact`` per recovered element. Each
 trace link goes from a database item to an element recovered from it, with the mapping rule as
 ``RuleEvidence`` (``db_to_buml:column->attribute``, ``db_to_buml:fk->association``...) and a
 confidence of 1.
