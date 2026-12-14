@@ -9,6 +9,7 @@ intermediate; every node is built via ``make_node`` and every edge via
 
 import logging
 import re
+import uuid
 from besser.utilities.web_modeling_editor.backend.services.converters.minted_values import new_id
 from besser.BUML.metamodel.structural import (
     Class, Property, Method, Parameter as StructuralParameter, DomainModel,
