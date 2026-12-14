@@ -395,6 +395,37 @@ class TestDomainModelBuilder:
         assert attrs["id"].is_id is True and attrs["id"].is_external_id is False
         assert attrs["title"].is_external_id is False
 
+    def test_value_range_roundtrip(self, tmp_path):
+        """min_value / max_value survive domain_model_to_code, and only appear when set."""
+        age = Property(name="age", type=IntegerType, min_value=0, max_value=130)
+        score = Property(name="score", type=FloatType, min_value=0.5)
+        limit = Property(name="limit", type=FloatType, max_value=1e-7)
+        name = Property(name="name", type=StringType)
+        count = Property(name="count", type=IntegerType)
+        person = Class(name="Person", attributes={age, score, limit, name, count})
+        model = DomainModel(name="People", types={person}, associations=set())
+
+        file_path = str(tmp_path / "range_model.py")
+        domain_model_to_code(model, file_path)
+        with open(file_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        lines = {n: next(line for line in code.splitlines() if f'name="{n}"' in line)
+                 for n in ("age", "score", "limit", "name", "count")}
+        assert "min_value=0, max_value=130" in lines["age"]
+        assert "min_value=0.5" in lines["score"] and "max_value" not in lines["score"]
+        assert "max_value=1e-07" in lines["limit"] and "min_value" not in lines["limit"]
+        for unbounded in ("name", "count"):
+            assert "min_value" not in lines[unbounded] and "max_value" not in lines[unbounded]
+
+        namespace: dict = {}
+        exec(code, namespace)
+        attrs = {a.name: a for a in namespace["domain_model"].get_class_by_name("Person").attributes}
+        assert (attrs["age"].min_value, attrs["age"].max_value) == (0, 130)
+        assert (attrs["score"].min_value, attrs["score"].max_value) == (0.5, None)
+        assert (attrs["limit"].min_value, attrs["limit"].max_value) == (None, 1e-7)
+        assert (attrs["count"].min_value, attrs["count"].max_value) == (None, None)
+
     def test_generalization(self, tmp_path):
         """Generalization relationships are generated."""
         animal = Class(name="Animal")
@@ -777,6 +808,17 @@ class TestQuantumModelBuilder:
 
         assert "control_qubits" in code
         assert "ControlState.CONTROL" in code
+
+    def test_the_same_circuit_gives_the_same_code(self, tmp_path):
+        """Gate variables are numbered in order, not named after the gate object's id()."""
+        first, second = self._build_simple_circuit(), self._build_simple_circuit()
+        quantum_model_to_code(first, str(tmp_path / "first.py"))
+        quantum_model_to_code(second, str(tmp_path / "second.py"))
+
+        code = (tmp_path / "first.py").read_text(encoding="utf-8")
+        assert code == (tmp_path / "second.py").read_text(encoding="utf-8")
+        assert "gate_HadamardGate_1 = HadamardGate(target_qubit=0)" in code
+        assert "gate_Measurement_3 = Measurement(" in code
 
 
 # ---------------------------------------------------------------------------
@@ -1324,6 +1366,16 @@ class TestProjectBuilder:
             code = f.read()
 
         assert "TestProject" in code
+
+    def test_project_without_metadata_is_written(self, tmp_path):
+        """``Project(name, models)`` leaves metadata unset; the code gets an empty description."""
+        project = self._build_simple_project()
+        project.metadata = None
+        file_path = str(tmp_path / "project.py")
+        project_to_code(project, file_path)
+
+        with open(file_path, "r", encoding="utf-8") as f:
+            assert 'metadata = Metadata(description="")' in f.read()
 
     def test_domain_model_included(self, tmp_path):
         """Domain model content is embedded in the project code."""

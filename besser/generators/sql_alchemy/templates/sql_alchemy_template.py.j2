@@ -111,13 +111,16 @@ class {{ class.name }}(
             {{parent.name}}{{ ", " if not loop.last else "):" }}
     {% endfor -%}
     {% else -%}
-    {% if class.name in concrete_parents -%}
+    {% if class.name in concrete_parents and class.specializations() -%}
     AbstractConcreteBase, Base):
     {% else -%}
         Base):
     {% endif -%}
     {% endif -%}
-    {%- if class.name in concrete_parents -%}
+    {%- if class.name in concrete_parents and not class.specializations() -%}
+    # No class specializes it yet: a polymorphic union over no table would fail every mapper.
+    __abstract__ = True
+    {%- elif class.name in concrete_parents -%}
     strict_attrs = True
     {%- else -%}
     __tablename__ = "{{class.name.lower()}}"
@@ -212,7 +215,7 @@ class {{ class.name }}(
     subtract two methods instead of two dates. #}
     {%- set column_names = class.all_attributes() | map(attribute='name') | list
                          + class.association_ends() | map(attribute='name') | list %}
-    {%- for method in class.methods|sort(attribute='name') if method.code and method.name not in column_names %}{% trace method, "method" %}
+    {%- for method in class.methods|sort(attribute='name') if methods and method.code and method.name not in column_names %}{% trace method, "method" %}
 
 {{ normalize_code(method.code, method.name) | indent(4, first=true) }}{% endtrace %}
     {%- endfor %}
@@ -318,7 +321,7 @@ class {{ asso_class.name }}(Base):
     read-only views over the same table. #}
     {%- for end in asso_class.association.ends|sort(attribute='name') %}
         {%- set other_end = (asso_class.association.ends | reject('equalto', end) | list)[0] %}
-        {%- set joins %}{% if pin %}, primaryjoin={{ other_end.type.name }}.{{ ids.get(other_end.type.name, 'id') }} == {{ asso_class.name }}.{{ other_end.name }}_id, secondaryjoin={{ end.type.name }}.{{ ids.get(end.type.name, 'id') }} == {{ asso_class.name }}.{{ end.name }}_id{% endif %}{% endset %}
+        {%- set joins %}{% if pin %}, primaryjoin={{ other_end.type.name }}.{{ ids.get(other_end.type.name, 'id')  | orm }} == {{ asso_class.name }}.{{ other_end.name }}_id, secondaryjoin={{ end.type.name }}.{{ ids.get(end.type.name, 'id')  | orm }} == {{ asso_class.name }}.{{ end.name }}_id{% endif %}{% endset %}
         {%- if end.multiplicity.max > 1 %}
 {{ other_end.type.name }}.{{ end.name }}: Mapped_[List_["{{ end.type.name }}"]] = relationship("{{ end.type.name }}", secondary={{ asso_class.name }}.__table__, viewonly=True{{ joins }})
         {%- else %}

@@ -46,6 +46,9 @@ interface TableColumn {
   readOnly?: boolean;
   // The backend accepts null for it (an optional attribute)
   nullable?: boolean;
+  // The attribute's value range (an int or float attribute); either bound can be missing
+  minValue?: number;
+  maxValue?: number;
 }
 
 interface TableOptions {
@@ -74,12 +77,43 @@ interface Props {
   styles?: CSSProperties;
   className?: string;
   dataBinding?: Record<string, any>;
+  // Columns of hand-written code (src/extensions.tsx): shown after the model's, never edited or sent.
+  extraColumns?: Array<{ label: string; render: (row: any) => React.ReactNode }>;
 }
 
 // Stable fallbacks: a fresh `[]` per render would invalidate the columns ->
 // formColumns memo chain on every render and re-trigger the modal effects.
 const EMPTY_COLUMNS: any[] = [];
 const EMPTY_FILTERS: Record<string, string> = {};
+
+// A bound of a value range as a number, or undefined when the model sets none.
+const toBound = (value: any): number | undefined => {
+  if (value === undefined || value === null || value === "") {
+    return undefined;
+  }
+  const bound = Number(value);
+  return Number.isFinite(bound) ? bound : undefined;
+};
+
+// The message for a value outside the range of an attribute, or "" when it is inside.
+const valueRangeError = (label: string, value: any, minValue?: number, maxValue?: number): string => {
+  if (value === undefined || value === null || value === "") {
+    return "";
+  }
+  const numeric = Number(value);
+  if (Number.isNaN(numeric)) {
+    return "";
+  }
+  const belowMin = minValue !== undefined && numeric < minValue;
+  const aboveMax = maxValue !== undefined && numeric > maxValue;
+  if (!belowMin && !aboveMax) {
+    return "";
+  }
+  if (minValue !== undefined && maxValue !== undefined) {
+    return `${label} must be between ${minValue} and ${maxValue}`;
+  }
+  return minValue !== undefined ? `${label} must be at least ${minValue}` : `${label} must be at most ${maxValue}`;
+};
 
 // Helper to get value from nested path (e.g., customer.age)
 const getNestedValue = (obj: any, path: string): any => {
@@ -110,6 +144,7 @@ export const TableComponent: React.FC<Props> = ({
   styles,
   className,
   dataBinding,
+  extraColumns,
 }) => {
   // Local state for table data
   const [tableData, setTableData] = useState<any[]>(data ?? []);
@@ -252,6 +287,8 @@ export const TableComponent: React.FC<Props> = ({
           associationClass: col.column_type === "lookup" ? associationClass : undefined,
           readOnly: Boolean((col as any).readOnly ?? (col as any).read_only),
           nullable: Boolean((col as any).nullable),
+          minValue: toBound((col as any).minValue ?? (col as any).min_value),
+          maxValue: toBound((col as any).maxValue ?? (col as any).max_value),
         };
       });
   };
@@ -961,9 +998,17 @@ export const TableComponent: React.FC<Props> = ({
                   
                   // Validate required fields
                   const missingFields: string[] = [];
+                  const rangeErrors: string[] = [];
                   formColumns.forEach(col => {
                     if (col.readOnly) {
                       return;
+                    }
+                    // A number outside the attribute's value range
+                    if (col.columnType !== 'lookup' && (col.type === 'int' || col.type === 'float')) {
+                      const rangeError = valueRangeError(col.label, formValues[col.field], col.minValue, col.maxValue);
+                      if (rangeError) {
+                        rangeErrors.push(rangeError);
+                      }
                     }
                     if (col.required) {
                       if (col.columnType === 'lookup') {
@@ -1005,6 +1050,11 @@ export const TableComponent: React.FC<Props> = ({
 
                   if (missingFields.length > 0) {
                     setValidationError(`Please fill in the following required fields: ${missingFields.join(', ')}`);
+                    return;
+                  }
+
+                  if (rangeErrors.length > 0) {
+                    setValidationError(rangeErrors.join('. '));
                     return;
                   }
                   
@@ -1539,6 +1589,8 @@ export const TableComponent: React.FC<Props> = ({
                           'text'
                         }
                         step={col.type === 'float' ? 'any' : undefined}
+                        min={col.type === 'int' || col.type === 'float' ? col.minValue : undefined}
+                        max={col.type === 'int' || col.type === 'float' ? col.maxValue : undefined}
                         value={formValues[col.field] ?? ""}
                         onChange={e => setFormValues(fv => ({ ...fv, [col.field]: e.target.value }))}
                         placeholder={col.type === 'list' ? 'item1, item2, item3' : ''}
@@ -1685,6 +1737,11 @@ export const TableComponent: React.FC<Props> = ({
                       </div>
                     </th>
                   ))}
+                  {(extraColumns ?? []).map((column, index) => (
+                    <th key={`${id}-extra-${index}`} style={{ textAlign: "left", padding: "10px 8px", fontWeight: 600 }}>
+                      {column.label}
+                    </th>
+                  ))}
                   {resolvedOptions.rowActions.length > 0 && <th style={{ padding: "10px 4px" }}></th>}
                   {resolvedOptions.actionButtons && (
                     <th style={{ textAlign: "center", padding: "10px 4px", fontWeight: 600, width: "40px", minWidth: "40px", maxWidth: "40px", overflow: "hidden" }}></th>
@@ -1784,6 +1841,11 @@ export const TableComponent: React.FC<Props> = ({
                       </td>
                     );
                   })}
+                  {(extraColumns ?? []).map((column, index) => (
+                    <td key={`${id}-extra-${index}`} style={{ padding: "10px 8px" }}>
+                      {column.render(row)}
+                    </td>
+                  ))}
                   {resolvedOptions.rowActions.length > 0 && (
                     <td style={{ padding: "6px 8px", whiteSpace: "nowrap" }}>
                       {resolvedOptions.rowActions.map((action: { label: string; onClick: (row: any) => void }) => (

@@ -55,10 +55,19 @@ value is refused with HTTP 409.
 
 Pass ``ocl_check_constraints=True`` to ``generate`` to turn the simple OCL invariants of the model
 into ``CheckConstraint`` entries in each table's ``__table_args__`` (off by default). Which invariants
-are translated is described in :ref:`sql-ocl-check-constraints`.
+are translated is described in :ref:`sql-ocl-check-constraints`. The value range of an ``int`` or ``float``
+attribute (``min_value`` / ``max_value``) becomes an inclusive ``CheckConstraint`` as well, under the same flag.
 
 Both can also be given to the generator when you create it, which is how
 :doc:`regenerating` gets them, as it calls ``generate`` with no arguments.
+
+An attribute named ``metadata``, ``registry`` or ``_sa_registry`` keeps that column name, but its
+mapped attribute takes a trailing underscore (``metadata_``, another one while the model already
+uses that name): SQLAlchemy's declarative base keeps these names for itself (2.0 refuses
+``metadata``, 2.1 warns on ``metadata`` and ``registry``). Code that reads the record writes
+``question.metadata_``; ``Question.metadata`` is the ``MetaData`` of every table, not the column.
+The :doc:`backend` generator reads and writes the attribute under its mapped name and answers with
+the model's.
 
 Generated Output
 ----------------

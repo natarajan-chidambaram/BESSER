@@ -9,7 +9,7 @@ intermediate; every node is built via ``make_node`` and every edge via
 
 import logging
 import re
-import uuid
+from besser.utilities.web_modeling_editor.backend.services.converters.minted_values import new_id
 from besser.BUML.metamodel.structural import (
     Class, Property, Method, Parameter as StructuralParameter, DomainModel,
     PrimitiveDataType, Enumeration,
@@ -269,8 +269,15 @@ def _attr_row(attr: Property, take_id) -> dict:
         "isExternalId": attr.is_external_id,
         "isDerived": attr.is_derived,
     }
+    if attr.is_read_only:  # written only when set: a file without it reads as not read-only
+        row["isReadOnly"] = True
     if attr.default_value is not None:
         row["defaultValue"] = _json_safe_default(attr.default_value)
+    # The optional value range is written only when a bound is set.
+    if attr.min_value is not None:
+        row["minValue"] = attr.min_value
+    if attr.max_value is not None:
+        row["maxValue"] = attr.max_value
     return _set_timestamp(row, attr)
 
 
@@ -292,7 +299,7 @@ def _method_row(method: Method, type_obj: Class, method_diagram_refs: dict, take
     for param in method.parameters:
         param_type = param.type.name if hasattr(param.type, "name") else str(param.type)
         param_row: dict = {
-            "id": str(uuid.uuid4()),
+            "id": new_id(),
             "name": param.name,
             "parameterType": param_type,
         }

@@ -14,6 +14,47 @@ logger = logging.getLogger(__name__)
 _SECRET_WORDS = frozenset({"password", "passwd", "pwd", "passphrase", "passcode", "secret", "salt"})
 _SECRET_TOKEN_KINDS = frozenset({"access", "refresh", "auth", "api", "reset", "session"})
 
+#: The rule of :func:`is_password_name`, also rendered into the generated backend's ``main_api.py``
+#: (which cannot import BESSER): the words of a name, the last word that makes it a password, and
+#: the one trailing word that may follow it.
+NAME_WORDS_PATTERN = r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+"
+PASSWORD_WORD_PATTERN = r"(?:hashed|encrypted)?(?:password|passwd|pwd|passphrase|passcode)(?:hash|digest)?"
+PASSWORD_TRAILING_WORDS = ("confirm", "confirmation", "digest", "hash", "hashed", "new", "old")
+_NAME_WORDS = re.compile(NAME_WORDS_PATTERN)
+_PASSWORD_WORD = re.compile(PASSWORD_WORD_PATTERN)
+
+
+def is_password_name(name: object) -> bool:
+    """Whether a field name holds a password or its hash.
+
+    The generated backend never returns such a field and its generic update (PUT) never changes it.
+
+    The name is read as camelCase / snake_case words. Its last word, or the word before one
+    trailing ``hash``, ``hashed``, ``digest``, ``confirm``, ``confirmation``, ``new`` or ``old``,
+    is ``password``, ``passwd``, ``pwd``, ``passphrase`` or ``passcode``, optionally glued to a
+    ``hashed`` / ``encrypted`` prefix or a ``hash`` / ``digest`` suffix (``passwordhash``). So
+    ``password``, ``passwordHash``, ``hashed_password``, ``password_digest`` and ``newPassword``
+    match. ``password_reset_sent_at``, ``passwordChangedAt``, ``passwordHint``, ``hasPassword``,
+    ``passwordless``, ``pass``, ``passport`` and every token or key name do not.
+    """
+    if not isinstance(name, str):
+        return False
+    words = [word.lower() for word in _NAME_WORDS.findall(name)]
+    if len(words) > 1 and words[-1] in PASSWORD_TRAILING_WORDS:
+        words = words[:-1]
+    return bool(words) and words[0] not in ("is", "has") and _PASSWORD_WORD.fullmatch(words[-1]) is not None
+
+
+#: Attribute types whose values are no text; the generated response filter keeps such a value whatever its key.
+NON_TEXT_TYPE_NAMES = ("bool", "int", "float")
+
+
+def is_password_field(name: object, type_name: object) -> bool:
+    """Whether a model field holds a password or its hash: a password name (:func:`is_password_name`)
+    whose type is not ``bool``, ``int`` or ``float``. A flag or number so named
+    (``mustChangePassword: bool``, ``passcode: int``) is returned and updated like any other field."""
+    return type_name not in NON_TEXT_TYPE_NAMES and is_password_name(name)
+
 
 def is_secret_attribute(attribute: Property) -> bool:
     """Whether a text attribute's name marks it as a stored secret, such as a password hash.
@@ -26,7 +67,8 @@ def is_secret_attribute(attribute: Property) -> bool:
     ``token`` alone or after ``access``, ``refresh``, ``auth``, ``api``, ``reset``
     or ``session``. Any other last word (``passwordHint``, ``tokenCount``) and an
     ``is`` / ``has`` prefix make ordinary data. Only the search filter depends
-    on this: the attribute is stored, validated and returned like any other.
+    on this: the attribute is stored and validated like any other, and returned unless
+    :func:`is_password_field` holds for it.
     """
     if attribute.type.name not in ("str", "string"):
         return False
@@ -43,15 +85,20 @@ def is_secret_attribute(attribute: Property) -> bool:
 def is_server_owned_attribute(attribute: Property) -> bool:
     """Whether backend create/update payloads omit this generated attribute.
 
-    Covers the surrogate `id`, audit timestamps (createdAt/updatedAt), and any
+    Covers the surrogate `id`, audit timestamps (createdAt/updatedAt), any
     attribute the model marks `is_derived=True` -- a value the server computes,
-    which the client must never be asked to supply on create/update. A declared
-    primary key (`is_id`) is always client-supplied regardless of these checks.
+    which the client must never be asked to supply on create/update -- and any
+    attribute marked `is_read_only=True`: a value only the server sets (a
+    booking's status, an owner id), which is OpenAPI's `readOnly`: absent from
+    request bodies, a sent value ignored, the default or server code supplies
+    it. A declared primary key (`is_id`) is always client-supplied regardless
+    of these checks.
     """
     return not attribute.is_id and (
         attribute.name == "id"
         or attribute.name.lower().replace("_", "") in {"createdat", "updatedat"}
         or attribute.is_derived
+        or attribute.is_read_only
     )
 
 

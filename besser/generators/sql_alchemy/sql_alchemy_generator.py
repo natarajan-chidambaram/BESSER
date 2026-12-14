@@ -21,6 +21,34 @@ from besser.generators.structural_utils import (
 
 logger = logging.getLogger(__name__)
 
+#: Names a class of SQLAlchemy's declarative base cannot map: the non-dunder members of
+#: ``DeclarativeBase`` (2.0.29 and 2.1.9). 2.0 refuses ``metadata``, 2.1 warns on ``metadata`` and
+#: ``registry``, and ``_sa_registry`` breaks the mapping on both.
+DECLARATIVE_RESERVED_NAMES = ("metadata", "registry", "_sa_registry")
+
+
+def orm_attribute_names(model: DomainModel) -> dict[str, str]:
+    """The mapped attribute name of each model attribute named like ``DECLARATIVE_RESERVED_NAMES``.
+
+    The mapped attribute takes a trailing underscore, or more while that name is used in the model
+    (by an attribute, an association end or a lowercased class, the keys an answer of the API can
+    carry), so a backend can rename it back in every answer. The column keeps the model's name.
+    """
+    attributes = {attribute.name for cls in model.get_classes() for attribute in cls.attributes
+                  if not is_shadowed_by_association_end(attribute)}
+    taken = ({attribute.name for cls in model.get_classes() for attribute in cls.attributes}
+             | {end.name for association in model.associations for end in association.ends}
+             | {cls.name.lower() for cls in model.get_classes()})
+    names = {}
+    for name in DECLARATIVE_RESERVED_NAMES:
+        if name in attributes:
+            mapped = name + "_"
+            while mapped in taken:
+                mapped += "_"
+            names[name] = mapped
+            taken.add(mapped)
+    return names
+
 
 class SQLAlchemyGenerator(GeneratorInterface):
     """
@@ -287,7 +315,7 @@ class SQLAlchemyGenerator(GeneratorInterface):
                 + f"\n\nSupported types: {', '.join(sorted(self.TYPES))}."
             )
 
-    def generate(self, dbms: str = None, ocl_check_constraints: bool = None):
+    def generate(self, dbms: str = None, ocl_check_constraints: bool = None, methods: bool = True):
         """
         Generates SQLAlchemy code based on the provided B-UML model and saves it to the specified
         output directory.
@@ -301,6 +329,8 @@ class SQLAlchemyGenerator(GeneratorInterface):
             ocl_check_constraints (bool, optional): Translate simple OCL invariants of the model
             (comparisons of an attribute with a literal, joined by ``and``) into ``CheckConstraint``
             table arguments. Untranslatable constraints are skipped. Defaults to the generator's option.
+            methods (bool, optional): Write the code of the model's methods into the classes. ``SQLGenerator``
+            turns it off: it runs the module to print the tables, and must not run code taken from the model.
             An invariant ``<Class>.allInstances()->isUnique(<attribute>)`` makes a unique column either way.
 
         Returns:
@@ -334,11 +364,15 @@ class SQLAlchemyGenerator(GeneratorInterface):
 
         templates_path = os.path.join(os.path.dirname(
             os.path.abspath(__file__)), "templates")
+        orm_names = orm_attribute_names(self.model)
         env = traced_environment(templates_path)
         env.globals.update(normalize_code=normalize_method_code,
                            is_shadowed_by_association_end=is_shadowed_by_association_end,
                            end_hidden_by_attribute=end_hidden_by_attribute,
-                           key_string_type=self.KEY_STRING_TYPE)
+                           key_string_type=self.KEY_STRING_TYPE,
+                           orm_names=orm_names)
+        # The mapped attribute name of a model attribute (see orm_attribute_names)
+        env.filters['orm'] = lambda name: orm_names.get(name, name)
         # default_value reaches the metamodel unvalidated from request JSON and
         # used to be interpolated raw into the generated module — which
         # SQLGenerator then EXECUTES. These emit literals, never expressions.
@@ -360,6 +394,7 @@ class SQLAlchemyGenerator(GeneratorInterface):
             sort=sort_by_timestamp,
             concrete_parents=concrete_parents,
             check_constraints=check_constraints,
+            methods=methods,
             external_id_keys=external_id_keys,
             composite_keys=composite_keys,
             unique_attributes=unique_attributes,
