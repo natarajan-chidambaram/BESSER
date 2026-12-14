@@ -68,3 +68,4 @@ def test_the_response_carries_the_trace_of_the_recovery(client):
     assert "db:column:customer:email" in linked
     members = {row["id"] for node in body["model"]["nodes"] for row in node["data"].get("attributes", [])}
     assert "db:column:customer:email" in members
+

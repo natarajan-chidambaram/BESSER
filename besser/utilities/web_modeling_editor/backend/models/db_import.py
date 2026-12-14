@@ -62,3 +62,38 @@ class DbResyncResponse(DbImportResponse):
     recovery: Dict[str, Any] = Field(..., description="The source as just read: what the next re-sync takes as ``base``")
     migration: str = Field("", description="SQLite statements that bring a database generated from the last import's "
                                            "diagram to the merged one (comments for what needs a table rebuild)")
+
+
+class DbDataMigrationRequest(BaseModel):
+    """Copy the rows of one live database into another whose schema was generated from the reviewed model."""
+    source: SecretStr = Field(..., description="URL of the database to read, such as mysql+pymysql://user:pw@host/db")
+    target: SecretStr = Field(..., description="URL of the database to fill, e.g. postgresql+psycopg2://user:pw@host/db; "
+                                               "its tables must exist and be empty")
+
+
+class DbTableCopy(BaseModel):
+    """What happened to one table."""
+    table: str
+    rowsSource: int
+    rowsCopied: int
+    rowsTarget: int
+    skipped: Optional[str] = None
+
+
+class DbDataMigrationResponse(BaseModel):
+    """The outcome of a data migration: per-table counts and every warning (nothing is rejected silently)."""
+    ok: bool = Field(..., description="Nothing failed and every table has as many rows in the target as in the source")
+    tables: List[DbTableCopy]
+    warnings: List[str]
+    error: Optional[str] = Field(None, description="Set when the copy was rolled back; nothing was written")
+
+
+class DbDataExportRequest(BaseModel):
+    """The data of an imported database as a seed for the application generated from the reviewed class diagram."""
+    kind: Literal["live", "ddl"] = Field(..., description="live: source is a database URL; ddl: the data is INSERTs")
+    source: SecretStr = Field(..., description="The database URL, or the SQL text whose INSERT statements are loaded")
+    dialect: Literal["mysql", "sqlite", "postgresql"] = Field("mysql", description="Dialect of the SQL text (kind=ddl)")
+    diagram: Dict[str, Any] = Field(..., description="The class diagram the application is generated from")
+    title: str = Field("Model", max_length=100)
+    targetDialect: Literal["mysql", "sqlite", "postgresql"] = Field(
+        "sqlite", description="sqlite: a ready seed.db; mysql / postgresql: seed.sql of INSERT statements")

@@ -7,13 +7,13 @@ only a network database URL is accepted, never a file path, ``sqlite:`` URL or `
 would read the server's own files or secrets.
 """
 
-__all__ = ["db_to_domain_model"]
+__all__ = ["db_to_domain_model", "recover", "import_outputs"]
 
 import logging
 from typing import Any, Dict, List, Tuple
 
 from besser.BUML.metamodel.structural import DomainModel
-from besser.BUML.notations.db_to_buml import db_to_buml
+from besser.BUML.notations.db_to_buml import RecoveryResult, db_to_buml
 from besser.utilities.secret_redaction import sanitize_config
 from besser.utilities.web_modeling_editor.backend.models.db_import import DbImportRequest
 from besser.utilities.web_modeling_editor.backend.services.converters.buml_to_json.trace_converter import (
@@ -32,8 +32,8 @@ def _check_live_url(url: str) -> None:
                               "mysql+pymysql://user:password@host:3306/database.")
 
 
-def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict[str, Any]], Dict[str, Any]]:
-    """The recovered model, its deviations (each a ``warnings`` entry of the response) and the trace file JSON."""
+def recover(request: DbImportRequest) -> RecoveryResult:
+    """The recovery of the source: its model, trace, deviations and the schema it was read from."""
     source = request.source.get_secret_value()
     if request.kind == "live":
         if not get_settings().db_import_allow_live:
@@ -41,15 +41,24 @@ def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict
                                      "(set BESSER_DB_IMPORT_ALLOW_LIVE=true); upload a .sql dump instead.")
         _check_live_url(source)
     try:
-        result = db_to_buml(source, kind=request.kind, model_name=request.modelName,
-                            dialect=request.dialect, name=request.name)
+        return db_to_buml(source, kind=request.kind, model_name=request.modelName,
+                          dialect=request.dialect, name=request.name)
     except ValueError as exc:  # unreadable source, unknown dialect, a driver that is not installed
         raise ConversionError(str(sanitize_config(str(exc)))) from exc
     except Exception as exc:  # a connection failure: its text may carry the URL, so only the type is shown
         logger.warning("Database import failed: %s", type(exc).__name__)
         raise ConversionError(f"Could not read the database ({type(exc).__name__}). "
                               "Check the URL, the credentials and that the server is reachable.") from exc
+
+
+def import_outputs(result: RecoveryResult) -> Tuple[DomainModel, List[Dict[str, Any]], Dict[str, Any]]:
+    """The model of a recovery, its deviations (each a ``warnings`` entry of the response) and the trace file JSON."""
     warnings = [{"code": deviation.kind, "message": deviation.detail, "object": deviation.source.object,
                  "line": deviation.source.line, "elementId": deviation.element_id,
                  "limit": deviation.limit} for deviation in result.deviations]
     return result.model, warnings, trace_buml_to_json(result.trace)
+
+
+def db_to_domain_model(request: DbImportRequest) -> Tuple[DomainModel, List[Dict[str, Any]], Dict[str, Any]]:
+    """The recovered model, its deviations (each a ``warnings`` entry of the response) and the trace file JSON."""
+    return import_outputs(recover(request))
