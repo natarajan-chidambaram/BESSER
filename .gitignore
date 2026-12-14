@@ -66,4 +66,4 @@ reviews/
 
 # Corporate proxy CA certs for building behind TLS inspection (site-internal, do not commit)
 ca-certs-extra/*.crt
-plan/generator_modifications.md
+plan/*

@@ -33,13 +33,14 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from besser.BUML.metamodel.structural import (
-    UNLIMITED_MAX_MULTIPLICITY, BinaryAssociation, BooleanType, Class, DataType, DateTimeType, DateType,
+    UNLIMITED_MAX_MULTIPLICITY, BinaryAssociation, BooleanType, Class, Constraint, DataType, DateTimeType, DateType,
     DomainModel, Element, Enumeration, EnumerationLiteral, FloatType, IntegerType, Metadata, Multiplicity,
     Property, StringType, TimeDeltaType, TimeType,
 )
 from besser.BUML.notations.db_to_buml.snapshot import (
-    ColumnInfo, ForeignKeyInfo, SchemaSnapshot, SourceRef, TableInfo,
+    CheckInfo, ColumnInfo, ForeignKeyInfo, SchemaSnapshot, SourceRef, TableInfo,
 )
+from besser.BUML.notations.db_to_buml.check_ocl import check_to_ocl
 from besser.utilities.identifiers import sanitize_identifier
 
 __all__ = ["Deviation", "DeviationKind", "Provenance", "Recovery", "Rule", "snapshot_to_buml", "map_column_type",
@@ -56,6 +57,10 @@ _ID_SAFE = re.compile(r"[A-Za-z0-9_-]+")
 _ID_UNSAFE_CHAR = re.compile(r"[^A-Za-z0-9_-]")
 
 
+# The SQL dialects whose generator writes an enumeration column as a plain string column: the others declare the
+# enumeration in the database (MySQL's inline ENUM, PostgreSQL's CREATE TYPE ... AS ENUM).
+_ENUM_AS_STRING_DIALECTS = frozenset({"sqlite"})
+
 COMMENT_NOT_WRITTEN = "The comment is held by the model as a description, but the SQL generator does not write it."
 
 
@@ -65,7 +70,6 @@ class DeviationKind:
     TYPE_FALLBACK = "type_fallback"      # an unknown or binary/JSON type typed as a string
     DEFAULT = "default"                  # a server default that is not an enumeration value
     COMPOSITE_KEY = "composite_key"      # a primary key of several columns: no is_id attribute
-    KEY_IS_FOREIGN = "key_is_foreign"    # a primary key column that is also a foreign key: the association holds it
     NO_PRIMARY_KEY = "no_primary_key"
     UNIQUE = "unique"                    # a unique constraint not read as a one-to-one key
     INDEX = "index"
@@ -91,7 +95,7 @@ class DeviationLimit:
 # ``Property.is_external_id`` might hold): its deviations say nothing rather than guess.
 _LIMIT_BY_KIND = {
     DeviationKind.TYPE_DETAIL: DeviationLimit.MODEL, DeviationKind.TYPE_FALLBACK: DeviationLimit.MODEL,
-    DeviationKind.COMPOSITE_KEY: DeviationLimit.MODEL, DeviationKind.KEY_IS_FOREIGN: DeviationLimit.MODEL,
+    DeviationKind.COMPOSITE_KEY: DeviationLimit.MODEL,
     DeviationKind.NO_PRIMARY_KEY: DeviationLimit.MODEL, DeviationKind.INDEX: DeviationLimit.MODEL,
     DeviationKind.FK_ACTION: DeviationLimit.MODEL, DeviationKind.FK_SKIPPED: DeviationLimit.MODEL,
     DeviationKind.FK_TARGET: DeviationLimit.MODEL, DeviationKind.VIEW: DeviationLimit.MODEL, DeviationKind.RENAMED: DeviationLimit.MODEL,
@@ -113,6 +117,7 @@ class Rule:
     FK_COLUMN = "db_to_buml:fk_column->association_end"
     LINK_TABLE = "db_to_buml:link_table->association"
     LINK_COLUMN = "db_to_buml:link_column->association_end"
+    CHECK = "db_to_buml:check->constraint"
 
 
 @dataclass(frozen=True)
@@ -274,8 +279,9 @@ def _unique_name(base: str, used: Set[str]) -> str:
 class _Mapper:
     """One mapping of one snapshot: collects the model, the deviations and the provenance."""
 
-    def __init__(self, snapshot: SchemaSnapshot):
+    def __init__(self, snapshot: SchemaSnapshot, target_dialect: str = "sqlite"):
         self.snapshot = snapshot
+        self.target_dialect = target_dialect
         self.deviations: List[Deviation] = []
         self.provenance: List[Provenance] = []
         self.classes: Dict[str, Class] = {}
@@ -283,6 +289,8 @@ class _Mapper:
         self.associations: List[BinaryAssociation] = []
         self.type_names: Set[str] = set()
         self.association_names: Set[str] = set()
+        self.constraint_names: Set[str] = set()
+        self.constraints: List[Constraint] = []
         self.member_names: Dict[str, Set[str]] = {}
         self.tables: Dict[str, TableInfo] = {table.name: table for table in snapshot.tables}
 
@@ -328,7 +336,8 @@ class _Mapper:
         source = self.snapshot.source
         name = model_name or (self.name(self.snapshot.schema, source) if self.snapshot.schema else DEFAULT_MODEL_NAME)
         model = DomainModel(name=name, types=set(self.classes.values()) | set(self.enumerations.values()),
-                            associations=set(self.associations))
+                            associations=set(self.associations),
+                            constraints=set(self.constraints))
         model.id = element_id("schema", self.snapshot.schema or DEFAULT_MODEL_NAME)
         self.traced(model, source, Rule.SCHEMA)
         if self.deviations:
@@ -349,40 +358,90 @@ class _Mapper:
                       f"The SQL generator names the table of a class in lower case ({cls.name.lower()!r}), "
                       f"not {table.name!r}.", cls)
         members: Set[str] = set()
+        attributes: Dict[str, Property] = {}
+        natural_key, key_unique = self.natural_key(table, fk_columns)
         for column in table.columns:
             # A foreign key column is the association. Kept as an attribute too, the generators would
             # define the column twice (the model's validation warns), even when it is the primary key.
             if column.name in fk_columns:
                 self.foreign_key_column_deviations(column, cls)
                 continue
-            prop = self.attribute(table, column, is_id=column.name == single_pk, used=members)
+            prop = self.attribute(table, column, is_id=column.name == single_pk, used=members,
+                                  is_external_id=column.name in natural_key)
             cls.add_attribute(prop)
-        key_is_foreign = [column for column in table.primary_key if column in fk_columns]
-        if key_is_foreign:
-            self.deviate(DeviationKind.KEY_IS_FOREIGN, table.source,
-                      f"Primary key column(s) {', '.join(key_is_foreign)} are also a foreign key: the association "
-                      f"holds them, so the SQL generator gives the table its own `id` primary key and the foreign key is an "
-                      f"ordinary column (unique only if the association is one-to-one).", cls)
+            attributes[column.name] = prop
         if len(table.primary_key) > 1:
-            self.deviate(DeviationKind.COMPOSITE_KEY, table.source,
-                      f"Primary key ({', '.join(table.primary_key)}) has several columns, which B-UML cannot hold "
-                      f"as one id: the SQL generator gives the table its own `id` primary key, and nothing keeps "
-                      f"({', '.join(table.primary_key)}) unique.", cls)
+            if natural_key.issuperset(table.primary_key):
+                self.deviate(DeviationKind.COMPOSITE_KEY, table.source,
+                          f"Primary key ({', '.join(table.primary_key)}) is held as external ids (unique together): "
+                          f"the SQL generator gives the table its own `id` primary key and writes them as a UNIQUE "
+                          f"constraint.", cls, DeviationLimit.GENERATOR)
+            else:
+                self.deviate(DeviationKind.COMPOSITE_KEY, table.source,
+                          f"Primary key ({', '.join(table.primary_key)}) has several columns, and a foreign key "
+                          f"column among them cannot be an external id: the SQL generator gives the table its own "
+                          f"`id` primary key, and nothing keeps ({', '.join(table.primary_key)}) unique.", cls)
         elif not table.primary_key:
             self.deviate(DeviationKind.NO_PRIMARY_KEY, table.source, f"Table {table.name!r} has no primary key.", cls)
         if table.comment:
             self.deviate(DeviationKind.COMMENT, table.source, COMMENT_NOT_WRITTEN, cls)
         for unique in table.unique_constraints:
+            if key_unique is unique:
+                continue
             if not any(fk.columns == unique.columns for fk in table.foreign_keys):
-                self.deviate(DeviationKind.UNIQUE, unique.source,
-                          f"Unique ({', '.join(unique.columns)}) is not held by the model.", cls)
+                self.deviate(DeviationKind.UNIQUE, unique.source, self.unique_detail(table, unique, natural_key), cls)
         for index in table.indexes:
             self.deviate(DeviationKind.INDEX, index.source, f"Index ({', '.join(index.columns)}) is not held by the model.",
                       cls)
         for check in table.checks:
-            self.deviate(DeviationKind.CHECK, check.source, f"Check {check.sqltext} is not held by the model.", cls)
+            self.check_constraint(table, check, cls, attributes)
         self.classes[table.name] = cls
         self.member_names[table.name] = members
+
+    def check_constraint(self, table: TableInfo, check: CheckInfo, cls: Class, attributes: Dict[str, Property]):
+        """A simple CHECK becomes an OCL invariant of the class; any other stays a deviation."""
+        translated = check_to_ocl(check.sqltext, {name: prop.type.name for name, prop in attributes.items()},
+                                  {name: prop.name for name, prop in attributes.items()})
+        if translated.body is None:
+            self.deviate(DeviationKind.CHECK, check.source,
+                         f"Check {check.sqltext} is not held by the model: {translated.reason}.", cls)
+            return
+        name = _unique_name(self.name(check.name or f"{table.name}_check", check.source), self.constraint_names)
+        constraint = Constraint(name=name, context=cls, language="OCL",
+                                expression=f"context {cls.name} inv {name}: {translated.body}")
+        constraint.id = element_id("check", table.name, name)
+        self.constraints.append(constraint)
+        self.traced(constraint, check.source, Rule.CHECK)
+
+    def natural_key(self, table: TableInfo, fk_columns: Set[str]):
+        """The columns held as external ids, and the unique constraint they come from (None for the primary key).
+
+        A class's external ids form one key (unique together), so only one key is held: the primary key when it
+        has several columns, else the only unique constraint. A key is held when none of its columns is nullable
+        (an external id is mandatory) or a foreign key column (that column is the association).
+        """
+        columns = {column.name: column for column in table.columns}
+        candidates = [(None, table.primary_key)] if len(table.primary_key) > 1 else []
+        candidates += [(unique, unique.columns) for unique in table.unique_constraints
+                       if not any(fk.columns == unique.columns for fk in table.foreign_keys)]
+        if len(candidates) != 1:
+            return set(), None
+        unique, key = candidates[0]
+        if any(name in fk_columns or name not in columns or columns[name].nullable for name in key):
+            return set(), None
+        return set(key), unique
+
+    @staticmethod
+    def unique_detail(table: TableInfo, unique, natural_key: Set[str]) -> str:
+        nullable = [c.name for c in table.columns if c.name in unique.columns and c.nullable]
+        if nullable:
+            return (f"Unique ({', '.join(unique.columns)}) is not held by the model: an external id is mandatory, "
+                    f"and {', '.join(nullable)} accepts NULL.")
+        foreign = [c for fk in table.foreign_keys for c in fk.columns if c in unique.columns]
+        if foreign:
+            return (f"Unique ({', '.join(unique.columns)}) is not held by the model: {', '.join(foreign)} is a foreign "
+                    f"key column, which cannot be an external id.")
+        return f"Unique ({', '.join(unique.columns)}) is not held by the model: the class has another key."
 
     def foreign_key_column_deviations(self, column: ColumnInfo, cls: Class):
         """What a foreign key column held besides the key: the generators write the column from the association."""
@@ -397,16 +456,18 @@ class _Mapper:
         if column.comment:
             self.deviate(DeviationKind.COMMENT, column.source, COMMENT_NOT_WRITTEN, cls)
 
-    def attribute(self, table: TableInfo, column: ColumnInfo, is_id: bool, used: Set[str]) -> Property:
+    def attribute(self, table: TableInfo, column: ColumnInfo, is_id: bool, used: Set[str],
+                  is_external_id: bool = False) -> Property:
         enumeration = self.enumeration(table, column) if column.enum_values else None
         default_value, deviations = None, []
         if enumeration is not None:
             prop_type = enumeration
             cleaned = _clean_default(column.default)
             default_value = cleaned if cleaned in {lit.name for lit in enumeration.literals} else None  # the member name: what the generators read
-            deviations.append((DeviationKind.TYPE_DETAIL, f"{column.type} is written by the SQL generator as a string column: the database "
-                                                 f"no longer rejects a value outside the enumeration.",
-                           DeviationLimit.GENERATOR))
+            if self.target_dialect in _ENUM_AS_STRING_DIALECTS:
+                deviations.append((DeviationKind.TYPE_DETAIL, f"{column.type} is written by the SQL generator as a string "
+                                                     f"column: the database no longer rejects a value outside the "
+                                                     f"enumeration.", DeviationLimit.GENERATOR))
             if cleaned is not None and default_value is None:
                 deviations.append((DeviationKind.DEFAULT, f"Default {column.default} is not a value of {enumeration.name}.",
                                DeviationLimit.MODEL))
@@ -422,7 +483,8 @@ class _Mapper:
                 deviations.append((DeviationKind.DEFAULT, f"Server default {column.default} is not held by the model.", None))
         prop = Property(
             name=_unique_name(self.name(column.name, column.source), used), type=prop_type,
-            is_id=is_id, is_optional=column.nullable and not is_id, default_value=default_value,
+            is_id=is_id, is_external_id=is_external_id, is_optional=column.nullable and not is_id and not is_external_id,
+            default_value=default_value,
             metadata=Metadata(description=column.comment) if column.comment else None,
             id=element_id("column", table.name, column.name),
         )
@@ -581,6 +643,11 @@ def _columns_unique(table: TableInfo, columns: Iterable[str]) -> bool:
     return bool(table.primary_key) and set(table.primary_key) == wanted
 
 
-def snapshot_to_buml(snapshot: SchemaSnapshot, model_name: Optional[str] = None) -> Recovery:
-    """Map ``snapshot`` to a domain model (named ``model_name``, else after the schema)."""
-    return _Mapper(snapshot).run(model_name)
+def snapshot_to_buml(snapshot: SchemaSnapshot, model_name: Optional[str] = None,
+                     target_dialect: str = "sqlite") -> Recovery:
+    """Map ``snapshot`` to a domain model (named ``model_name``, else after the schema).
+
+    ``target_dialect`` is the SQL dialect the model will be generated for: a deviation that depends on it (an
+    enumeration column written as a string) is reported for that dialect only.
+    """
+    return _Mapper(snapshot, target_dialect).run(model_name)
