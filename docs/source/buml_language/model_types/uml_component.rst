@@ -32,6 +32,9 @@ Base metamodel
   of structural ``Class`` names this component realizes (UML Realization).
 * ``Subsystem`` — a ``Component`` that is also a container of child
   components.
+* Every element (``Component``, ``Interface``) has ``tags``: tagged values, a name mapped to a string or a list
+  of strings (``{"vendor_features": ["AUTO_INCREMENT"]}``). They carry facts a box has no field for, such as the
+  entities a part serves; the editor JSON and ``component_model_to_code`` keep them.
 * ``Interface`` — a provided / required interface, referenced by interface
   relationships.
 * Relationships: ``InterfaceProvided`` and ``InterfaceRequired`` (Component

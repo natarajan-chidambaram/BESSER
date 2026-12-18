@@ -199,7 +199,7 @@ def _column(raw: dict, table: str, primary_key: Tuple[str, ...], uri: str, diale
         nullable=bool(raw.get("nullable", True)) and raw["name"] not in primary_key,
         primary_key=raw["name"] in primary_key, source=_ref(uri, f"{table}.{raw['name']}"),
         default=None if default is None else str(default), enum_values=enum_values, enum_name=enum_name,
-        comment=raw.get("comment") or None,
+        comment=raw.get("comment") or None, autoincrement=raw.get("autoincrement") is True,
     )
 
 

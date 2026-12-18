@@ -200,6 +200,8 @@ _STRING_STAND_INS = frozenset({
     "bytea",
 })
 _TYPE_MODIFIERS = frozenset({"unsigned", "signed", "zerofill"})
+# Integers of another width than B-UML's one integer: the value is kept, the range is not.
+_INTEGER_WIDTHS = frozenset({"tinyint", "smallint", "mediumint", "bigint"})
 _TYPE_ARGUMENTS = re.compile(r"\([^)]*\)")
 # Arguments that say nothing a B-UML type would hold (an INT display width).
 _ARGUMENT_FREE_TYPES = (IntegerType, BooleanType)
@@ -225,7 +227,7 @@ def map_column_type(type_text: str) -> TypeMapping:
     base = " ".join(base_words)
     if base in ("tinyint", "bool", "boolean") and arguments in ([], ["(1)"]) and base_words == words:
         if base == "tinyint" and not arguments:
-            return TypeMapping(IntegerType)
+            return TypeMapping(IntegerType, DeviationKind.TYPE_DETAIL)  # the 8-bit range is not held
         return TypeMapping(BooleanType)
     first = base_words[0] if base_words else ""
     if base in _STRING_STAND_INS or first in _STRING_STAND_INS:
@@ -233,7 +235,7 @@ def map_column_type(type_text: str) -> TypeMapping:
     mapped = _TYPE_MAPPING.get(base) or _TYPE_MAPPING.get(first)
     if mapped is None:
         return TypeMapping(StringType, DeviationKind.TYPE_FALLBACK)
-    exact = base in _TYPE_MAPPING and base_words == words
+    exact = base in _TYPE_MAPPING and base_words == words and base not in _INTEGER_WIDTHS
     if not exact or (arguments and mapped not in _ARGUMENT_FREE_TYPES):
         return TypeMapping(mapped, DeviationKind.TYPE_DETAIL)
     return TypeMapping(mapped)
@@ -620,6 +622,7 @@ class _Mapper:
                           f"would rename the column.", association)
         for column in table.columns:
             self.traced(association, column.source, Rule.LINK_COLUMN)
+            self.foreign_key_column_deviations(column, association)  # a link column's type detail goes with the table
         for fk in (fk_a, fk_b):
             actions = [f"ON {verb} {action}" for verb, action in (("DELETE", fk.on_delete), ("UPDATE", fk.on_update))
                        if action]

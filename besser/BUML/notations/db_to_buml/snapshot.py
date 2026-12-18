@@ -11,7 +11,7 @@ name, columns in table order), so two reads of an unchanged schema compare equal
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 __all__ = [
@@ -49,6 +49,8 @@ class ColumnInfo:
         enum_values: The values of an enumerated type, in declaration order (empty otherwise).
         enum_name: The name of a named enumerated type (a PostgreSQL type), None for an inline one.
         comment: The column comment (None when it has none).
+        autoincrement: Whether the database numbers it itself (MySQL ``AUTO_INCREMENT``). A vendor feature the
+            model does not hold, so it is left out of equality: two readers of one schema may differ on it.
         source: Where it was read.
     """
     name: str
@@ -60,6 +62,7 @@ class ColumnInfo:
     enum_values: Tuple[str, ...] = ()
     enum_name: Optional[str] = None
     comment: Optional[str] = None
+    autoincrement: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)

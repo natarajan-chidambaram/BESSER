@@ -190,10 +190,12 @@ class _Reader:
 
     def column(self, table: _Table, node: exp.ColumnDef) -> None:
         name = node.name
-        nullable, primary, default, comment = True, False, None, None
+        nullable, primary, default, comment, autoincrement = True, False, None, None, False
         for constraint in node.args.get("constraints") or []:
             kind = constraint.args["kind"]
-            if isinstance(kind, exp.NotNullColumnConstraint):
+            if isinstance(kind, exp.AutoIncrementColumnConstraint):
+                autoincrement = True
+            elif isinstance(kind, exp.NotNullColumnConstraint):
                 nullable = bool(kind.args.get("allow_null"))
             elif isinstance(kind, exp.PrimaryKeyColumnConstraint):
                 primary = True
@@ -214,7 +216,7 @@ class _Reader:
         table.columns.append(ColumnInfo(
             name=name, type=_type_text(node.args["kind"], self.dialect), nullable=nullable and not primary,
             primary_key=primary, source=self.ref(f"{table.name}.{name}", node), default=default,
-            enum_values=values, comment=comment))
+            enum_values=values, comment=comment, autoincrement=autoincrement))
 
     def constraint(self, table: _Table, item: exp.Expression) -> None:
         name = None

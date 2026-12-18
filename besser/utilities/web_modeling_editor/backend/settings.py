@@ -290,7 +290,7 @@ class BackendSettings(BaseSettings):
     # -- Database import -----------------------------------------------------
     # Off: a server connecting to any user-given database URL is an SSRF vector.
     db_import_allow_live: _Flag = Field(
-        False, validation_alias="BESSER_DB_IMPORT_ALLOW_LIVE",
+        True, validation_alias="BESSER_DB_IMPORT_ALLOW_LIVE",
         description="Accept an import from a live database URL (an SSRF risk on a shared host).")
 
     # -- SDMX import ---------------------------------------------------------

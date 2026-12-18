@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from besser.BUML.notations.db_to_buml.mapping import Deviation, DeviationKind
 from besser.BUML.notations.db_to_buml.snapshot import (
@@ -42,38 +42,60 @@ class Difference:
         object: The item, in the form of :attr:`SourceRef.object` (``customer.email``).
         detail: The two sides, for the report.
         deviation: The deviation that explains it, None when nothing does.
+        source_value: The value in the source (empty when the item exists on one side only).
+        regenerated_value: The value in the regenerated schema.
+        cosmetic: Whether the two sides mean the same (``INT`` and ``INTEGER``, a constraint name, the key SQLite
+            numbers itself): no deviation is owed, and it is not counted as a loss.
     """
     kind: str
     table: str
     object: str
     detail: str
     deviation: Optional[Deviation] = None
+    source_value: str = ""
+    regenerated_value: str = ""
+    cosmetic: bool = False
+
+
+class _Found(NamedTuple):
+    """A difference before the deviation that explains it is looked up."""
+    kind: str
+    table: str
+    object: str
+    detail: str
+    rule: "_Rule"
+    source_value: str = ""
+    regenerated_value: str = ""
+    cosmetic: bool = False
 
 
 def unexplained(differences: Sequence[Difference]) -> List[Difference]:
-    """The differences no deviation explains."""
-    return [difference for difference in differences if difference.deviation is None]
+    """The differences no deviation explains and that are not cosmetic."""
+    return [difference for difference in differences if difference.deviation is None and not difference.cosmetic]
 
 
 def check_fidelity(source: SchemaSnapshot, regenerated: SchemaSnapshot, deviations: Sequence[Deviation]) -> List[Difference]:
     """Every difference between ``source`` and ``regenerated``, each with the deviation that explains it (or None)."""
-    found: List[Tuple[str, str, str, str, "_Rule"]] = []
+    found: List[_Found] = []
     source_tables = {table.name.lower(): table for table in source.tables}
     regenerated_tables = {table.name.lower(): table for table in regenerated.tables}
     for key in sorted(set(source_tables) | set(regenerated_tables)):
         table, other = source_tables.get(key), regenerated_tables.get(key)
         if table is None:
-            found.append(("table_extra", other.name, other.name, "only in the regenerated schema", _on(other.name)))
+            found.append(_Found("table_extra", other.name, other.name, "only in the regenerated schema",
+                                _on(other.name), "", other.name))
         elif other is None:
-            found.append(("table_missing", table.name, table.name, "not regenerated", _on(table.name)))
+            found.append(_Found("table_missing", table.name, table.name, "not regenerated", _on(table.name),
+                                table.name, ""))
         else:
-            found.extend(_compare_tables(table, other))
+            found.extend(_compare_tables(table, other, regenerated.dialect))
     regenerated_views = {view.object for view in regenerated.views}
     for view in source.views:
         if view.object not in regenerated_views:
-            found.append(("view_missing", view.object, view.object, "views are not regenerated",
-                          _kinds(DeviationKind.VIEW, view.object)))
-    return [Difference(kind, table, obj, detail, _explaining(rule, deviations)) for kind, table, obj, detail, rule in found]
+            found.append(_Found("view_missing", view.object, view.object, "views are not regenerated",
+                                _kinds(DeviationKind.VIEW, view.object), view.object, ""))
+    return [Difference(f.kind, f.table, f.object, f.detail, None if f.cosmetic else _explaining(f.rule, deviations),
+                       f.source_value, f.regenerated_value, f.cosmetic) for f in found]
 
 
 # -- what explains a difference ----------------------------------------------------------------------------
@@ -112,47 +134,61 @@ def _explaining(rule: _Rule, deviations: Sequence[Deviation]) -> Optional[Deviat
 
 # -- comparing tables ---------------------------------------------------------------------------------------
 
-def _compare_tables(table: TableInfo, other: TableInfo):
+def _compare_tables(table: TableInfo, other: TableInfo, dialect: str) -> Iterator[_Found]:
     structural = _structural(table.name)
     if table.name != other.name:
-        yield ("table_renamed", table.name, table.name, f"{table.name} -> {other.name}", structural)
+        yield _Found("table_renamed", table.name, table.name, f"{table.name} -> {other.name}", structural,
+                     table.name, other.name)
     if (table.comment or None) != (other.comment or None):
-        yield ("comment_changed", table.name, table.name, f"{table.comment!r} -> {other.comment!r}",
-               _kinds(DeviationKind.COMMENT, table.name))
-    yield from _compare_columns(table, other, structural)
+        yield _Found("comment_changed", table.name, table.name, f"{table.comment!r} -> {other.comment!r}",
+                     _kinds(DeviationKind.COMMENT, table.name), table.comment or "", other.comment or "")
+    yield from _compare_columns(table, other, structural, dialect)
     yield from _compare_foreign_keys(table, other, structural)
     yield from _compare_named(table, other, structural, "unique", DeviationKind.UNIQUE,
-                              lambda t: [(u.columns, u.source.object) for u in t.unique_constraints])
+                              lambda t: [(u.columns, u.source.object, u.name) for u in t.unique_constraints])
     yield from _compare_named(table, other, structural, "index", DeviationKind.INDEX,
-                              lambda t: [(i.columns, i.source.object) for i in t.indexes])
+                              lambda t: [(i.columns, i.source.object, i.name) for i in t.indexes])
     yield from _compare_named(table, other, structural, "check", DeviationKind.CHECK,
-                              lambda t: [(c.sqltext, c.source.object) for c in t.checks])
+                              lambda t: [(c.sqltext, c.source.object, c.name) for c in t.checks])
 
 
-def _compare_named(table, other, structural, label, deviation_kind, items):
+def _name_difference(table: str, obj: str, label: str, source_name: Optional[str], other_name: Optional[str]):
+    """A constraint the generator names otherwise is the same constraint: cosmetic."""
+    if source_name and source_name != other_name:
+        yield _Found(f"{label}_name_changed", table, obj, f"{source_name} -> {other_name}", _on(obj),
+                     source_name, other_name or "", cosmetic=True)
+
+
+def _compare_named(table, other, structural, label, deviation_kind, items) -> Iterator[_Found]:
     """A unique constraint, index or check present on one side only."""
-    mine, theirs = dict(items(table)), dict(items(other))
-    for key, obj in mine.items():
+    mine = {key: (obj, name) for key, obj, name in items(table)}
+    theirs = {key: (obj, name) for key, obj, name in items(other)}
+    for key, (obj, name) in mine.items():
         if key not in theirs:
-            yield (f"{label}_missing", table.name, obj, f"{key} is not regenerated", _kinds(deviation_kind, obj))
-    for key, obj in theirs.items():
+            yield _Found(f"{label}_missing", table.name, obj, f"{key} is not regenerated",
+                         _kinds(deviation_kind, obj), str(key), "")
+        else:
+            yield from _name_difference(table.name, obj, label, name, theirs[key][1])
+    for key, (obj, _) in theirs.items():
         if key not in mine:
-            yield (f"{label}_extra", table.name, obj, f"{key} only in the regenerated schema", structural)
+            yield _Found(f"{label}_extra", table.name, obj, f"{key} only in the regenerated schema", structural,
+                         "", str(key))
 
 
-def _compare_columns(table: TableInfo, other: TableInfo, structural: _Rule):
+def _compare_columns(table: TableInfo, other: TableInfo, structural: _Rule, dialect: str) -> Iterator[_Found]:
     mine = {column.name: column for column in table.columns}
     theirs = {column.name: column for column in other.columns}
     for name, column in mine.items():
         if name not in theirs:
-            yield ("column_missing", table.name, column.source.object, f"{name} is not regenerated", structural)
+            yield _Found("column_missing", table.name, column.source.object, f"{name} is not regenerated", structural,
+                         name, "")
     for name, column in theirs.items():
         if name not in mine:
-            yield ("column_extra", table.name, column.source.object, f"{name} only in the regenerated schema",
-                   structural)
+            yield _Found("column_extra", table.name, column.source.object, f"{name} only in the regenerated schema",
+                         structural, "", name)
     for name, column in mine.items():
         if name in theirs:
-            yield from _compare_column(table, column, theirs[name], structural)
+            yield from _compare_column(table, column, other, theirs[name], structural, dialect)
 
 
 def _canonical_type(text: str) -> str:
@@ -160,27 +196,42 @@ def _canonical_type(text: str) -> str:
     return _TYPE_SPELLINGS.get(collapsed, collapsed)
 
 
-def _compare_column(table: TableInfo, column: ColumnInfo, other: ColumnInfo, structural: _Rule):
+def _is_rowid_alias(table: TableInfo, column: ColumnInfo, dialect: str) -> bool:
+    """Whether SQLite numbers ``column`` itself: an INTEGER that is the whole primary key is the row id."""
+    return dialect == "sqlite" and table.primary_key == (column.name,) and column.type.strip().upper() == "INTEGER"
+
+
+
+def _compare_column(table: TableInfo, column: ColumnInfo, other_table: TableInfo, other: ColumnInfo,
+                    structural: _Rule, dialect: str) -> Iterator[_Found]:
     obj = column.source.object
     in_key, other_in_key = column.name in table.primary_key, other.primary_key
     # A key column that is also a foreign key is the association: the generated `id` is the key by design.
     is_foreign = any(column.name in fk.columns for fk in table.foreign_keys)
     if in_key != other_in_key and not is_foreign:
-        yield ("primary_key_changed", table.name, obj, f"primary key: {in_key} -> {other_in_key}", structural)
+        yield _Found("primary_key_changed", table.name, obj, f"primary key: {in_key} -> {other_in_key}", structural,
+                     str(in_key), str(other_in_key))
     if column.nullable != other.nullable:
-        yield ("nullable_changed", table.name, obj, f"nullable: {column.nullable} -> {other.nullable}",
-               _kinds(DeviationKind.NULLABLE_LOST, obj))
+        yield _Found("nullable_changed", table.name, obj, f"nullable: {column.nullable} -> {other.nullable}",
+                     _kinds(DeviationKind.NULLABLE_LOST, obj), str(column.nullable), str(other.nullable))
     if _canonical_type(column.type) != _canonical_type(other.type):
-        yield ("type_changed", table.name, obj, f"{column.type} -> {other.type}", _kinds(_TYPE_DEVIATIONS, obj))
+        yield _Found("type_changed", table.name, obj, f"{column.type} -> {other.type}",
+                     _kinds(_TYPE_DEVIATIONS, obj), column.type, other.type)
+    elif column.type.strip().lower() != other.type.strip().lower():
+        yield _Found("type_spelling", table.name, obj, f"{column.type} -> {other.type}", _on(obj),
+                     column.type, other.type, cosmetic=True)
+    if column.autoincrement and not other.autoincrement:
+        yield _Found("autoincrement_changed", table.name, obj, "AUTO_INCREMENT -> none", _on(obj),
+                     "AUTO_INCREMENT", "none", cosmetic=_is_rowid_alias(other_table, other, dialect))
     if (column.default or None) != (other.default or None):
-        yield ("default_changed", table.name, obj, f"default: {column.default} -> {other.default}",
-               _kinds(DeviationKind.DEFAULT, obj))
+        yield _Found("default_changed", table.name, obj, f"default: {column.default} -> {other.default}",
+                     _kinds(DeviationKind.DEFAULT, obj), column.default or "", other.default or "")
     if (column.comment or None) != (other.comment or None):
-        yield ("comment_changed", table.name, obj, f"{column.comment!r} -> {other.comment!r}",
-               _kinds(DeviationKind.COMMENT, obj))
+        yield _Found("comment_changed", table.name, obj, f"{column.comment!r} -> {other.comment!r}",
+                     _kinds(DeviationKind.COMMENT, obj), column.comment or "", other.comment or "")
 
 
-def _compare_foreign_keys(table: TableInfo, other: TableInfo, structural: _Rule):
+def _compare_foreign_keys(table: TableInfo, other: TableInfo, structural: _Rule) -> Iterator[_Found]:
     """Pair each source foreign key with a regenerated one to the same table, in column order."""
     groups: Dict[str, Tuple[List[ForeignKeyInfo], List[ForeignKeyInfo]]] = {}
     for fk in sorted(table.foreign_keys, key=lambda f: f.columns):
@@ -190,13 +241,16 @@ def _compare_foreign_keys(table: TableInfo, other: TableInfo, structural: _Rule)
     for mine, theirs in groups.values():
         for fk, twin in zip(mine, theirs):
             if fk.columns != twin.columns:
-                yield ("fk_columns_changed", table.name, fk.source.object, f"{fk.columns} -> {twin.columns}",
-                       structural)
+                yield _Found("fk_columns_changed", table.name, fk.source.object, f"{fk.columns} -> {twin.columns}",
+                             structural, ", ".join(fk.columns), ", ".join(twin.columns))
+            yield from _name_difference(table.name, fk.source.object, "fk", fk.name, twin.name)
             for verb, a, b in (("DELETE", fk.on_delete, twin.on_delete), ("UPDATE", fk.on_update, twin.on_update)):
                 if (a not in _NO_ACTION or b not in _NO_ACTION) and a != b:
-                    yield ("fk_action_changed", table.name, fk.source.object, f"ON {verb} {a} -> {b}",
-                           _kinds(DeviationKind.FK_ACTION, fk.source.object))
+                    yield _Found("fk_action_changed", table.name, fk.source.object, f"ON {verb} {a} -> {b}",
+                                 _kinds(DeviationKind.FK_ACTION, fk.source.object), f"ON {verb} {a or 'NO ACTION'}", f"ON {verb} {b or 'NO ACTION'}")
         for fk in mine[len(theirs):]:
-            yield ("fk_missing", table.name, fk.source.object, "not regenerated", structural)
+            yield _Found("fk_missing", table.name, fk.source.object, "not regenerated", structural,
+                         ", ".join(fk.columns), "")
         for fk in theirs[len(mine):]:
-            yield ("fk_extra", table.name, fk.source.object, "only in the regenerated schema", structural)
+            yield _Found("fk_extra", table.name, fk.source.object, "only in the regenerated schema", structural,
+                         "", ", ".join(fk.columns))

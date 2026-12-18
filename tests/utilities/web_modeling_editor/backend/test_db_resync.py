@@ -136,3 +136,13 @@ def test_a_source_change_reaches_an_element_the_editor_has_decorated_without_a_c
     assert label["code"] == "" and label["visibility"] == "public"
     assert body["conflicts"] == []
     assert "db:column:tag:label" in {c["elementId"] for c in body["changes"]}
+
+
+def test_a_resync_returns_both_component_diagrams_of_the_source_as_it_is_now(client):
+    base = _import(client)
+    body = _resync(client, base, copy.deepcopy(base), SHOP + COUPON_TABLE)
+    application = {n["data"]["name"] for n in body["componentDiagram"]["nodes"]}
+    assert application == {"shop (8 tables)", "Views (1)", "schema", "engine"}
+    pipeline = {n["data"]["name"] for n in body["pipelineDiagram"]["nodes"]}
+    assert {"Importer", "Class model (7 entities, 6 associations)"} <= pipeline
+    assert body["componentDiagram"]["type"] == body["pipelineDiagram"]["type"] == "ComponentDiagram"

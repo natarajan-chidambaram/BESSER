@@ -297,7 +297,9 @@ def test_an_enumeration_is_a_deviation_for_sqlite_only():
     ("int(11)", IntegerType, None),
     ("INTEGER UNSIGNED", IntegerType, DeviationKind.TYPE_DETAIL),
     ("TINYINT(1)", BooleanType, None),
-    ("TINYINT", IntegerType, None),
+    ("TINYINT", IntegerType, DeviationKind.TYPE_DETAIL),  # B-UML has one integer: the 8-bit range is not held
+    ("BIGINT", IntegerType, DeviationKind.TYPE_DETAIL),
+    ("smallint", IntegerType, DeviationKind.TYPE_DETAIL),
     ("VARCHAR(255)", StringType, DeviationKind.TYPE_DETAIL),
     ("VARCHAR(50) COLLATE utf8mb4_bin", StringType, DeviationKind.TYPE_DETAIL),
     ("DOUBLE PRECISION", FloatType, None),

@@ -9,15 +9,9 @@ changed differently is a conflict: the user's version is kept and the element is
 __all__ = ["resync_class_diagram"]
 
 import logging
-import tempfile
-import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from besser.BUML.notations.db_to_buml.extractors.ddl import read_ddl
-from besser.generators.sql import SQLGenerator
 from besser.utilities.round_trip import Migration, migration_between
-from besser.utilities.web_modeling_editor.backend.constants.constants import TEMP_DIR_PREFIX
 from besser.utilities.web_modeling_editor.backend.models.db_import import DbResyncRequest
 from besser.utilities.web_modeling_editor.backend.services.converters import process_class_diagram
 from besser.utilities.web_modeling_editor.backend.services.exceptions import ConversionError
@@ -25,7 +19,12 @@ from besser.utilities.web_modeling_editor.backend.services.converters import cla
 from besser.utilities.web_modeling_editor.backend.services.deployment.model_merge import (
     _MISSING, OURS_WINS_KEYS, MergeConflict, merge_values,
 )
-from besser.utilities.web_modeling_editor.backend.services.reverse_engineering.db_reverse import db_to_domain_model
+from besser.utilities.web_modeling_editor.backend.services.reverse_engineering.db_reverse import (
+    import_outputs, recover,
+)
+from besser.utilities.web_modeling_editor.backend.services.reverse_engineering.db_views import (
+    import_views, regenerated_schema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,10 +158,7 @@ def _sqlite_schema(diagram: dict, title: str):
     except Exception as exc:
         logger.warning("Re-sync: a diagram could not be read (%s)", type(exc).__name__)
         raise ConversionError("The diagram to re-sync could not be read.") from exc
-    with tempfile.TemporaryDirectory(prefix=f"{TEMP_DIR_PREFIX}{uuid.uuid4().hex}_") as scratch:
-        SQLGenerator(model, scratch, sql_dialect="sqlite").generate()
-        text = next(Path(scratch).glob("*.sql")).read_text(encoding="utf-8")
-    return read_ddl(text, dialect="sqlite", name="generated.sql")
+    return regenerated_schema(model)
 
 
 def forward_migration(base: dict, merged: dict, title: str) -> Migration:
@@ -172,16 +168,19 @@ def forward_migration(base: dict, merged: dict, title: str) -> Migration:
 
 def resync_class_diagram(request: DbResyncRequest):
     """Merged diagram, deviations of the new read, its trace, the source's changes, conflicts, unchanged flag, origins,
-    migration and the new recovery (the next base)."""
-    theirs_model, warnings, trace = db_to_domain_model(request)
+    migration, the new recovery (the next base) and the two component diagrams of the source (``pipelineDiagram``,
+    ``componentDiagram``)."""
+    result = recover(request)
+    theirs_model, warnings, trace = import_outputs(result)
+    components = import_views(result, request)
     theirs_diagram = {**class_buml_to_json(theirs_model), "type": "ClassDiagram"}
     base, ours, theirs = flatten(request.base), flatten(request.ours), flatten(theirs_diagram)
     changes = source_changes(base, theirs)
     origins = element_origins(base, ours)
     if not changes:  # nothing changed in the source: the user's diagram is the answer
-        return request.ours, warnings, trace, changes, [], True, origins, Migration(), theirs_diagram
+        return request.ours, warnings, trace, changes, [], True, origins, Migration(), theirs_diagram, components
     merged, conflicts = merge_class_diagrams(base, ours, theirs)
     if conflicts:
         logger.warning("Re-sync: %d element(s) changed on both sides; the user's version is kept", len(conflicts))
     migration = forward_migration(base, merged, theirs_model.name)
-    return unflatten(merged), warnings, trace, changes, conflicts, False, origins, migration, theirs_diagram
+    return unflatten(merged), warnings, trace, changes, conflicts, False, origins, migration, theirs_diagram, components
